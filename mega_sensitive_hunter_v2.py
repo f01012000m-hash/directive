@@ -57,6 +57,11 @@ import sys
 import threading
 import time
 import traceback
+
+try:
+    from Registry import Registry
+except ImportError:
+    Registry = None
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -88,6 +93,25 @@ MAX_TOKEN_LENGTH = 200
 
 # Fraction of control bytes in a file sample that marks it as binary
 BINARY_CONTROL_CHAR_RATIO = 0.30
+
+# Windows Registry hive filenames (no extension) to include when hive scanning is enabled
+HIVE_FILENAMES = {
+    "SYSTEM", "SOFTWARE", "SAM", "SECURITY", "DEFAULT", "COMPONENTS",
+    "DRIVERS", "ELAM", "BCD-Template", "BBI", "userdiff",
+    "NTUSER.DAT", "UsrClass.dat", "Amcache.hve", "BCD", "Settings.dat",
+    "ActivationStore.dat", "Diff.hve", "Registry.dat", "Delta.hve",
+}
+HIVE_FILENAMES_UPPER = {name.upper() for name in HIVE_FILENAMES}
+
+# Hive-related extensions to include when hive scanning is enabled.
+# Known .dat hives are matched by filename above, so arbitrary .dat files stay excluded.
+HIVE_EXTENSIONS = {".hve", ".log", ".log1", ".log2", ".alt", ".sav", ".blf", ".regtrans-ms"}
+
+# True = On: parse Registry hives with python-registry (if installed) and scan keys/values
+START_WITH_REGISTRY_SCAN = False
+
+# True = On: scan hive files as raw text (binary hives -> fragmented strings/false positives)
+START_WITH_RAW_HIVE_SCAN = False
 
 
 # ==================================================================
@@ -201,7 +225,7 @@ DETECTION_RULES = [
     {
         "id": "AWS Secret Access Key",
         "probability": "CRITICAL",
-        "pattern": r"[A-Za-z0-9_]aws[A-Za-z0-9_](?:secret|access)[A-Za-z0-9_]\s[:=]\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?",
+        "pattern": r"[A-Za-z0-9_]aws[A-Za-z0-9_](?:secret|access)[A-Za-z0-9_]\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?",
         "group": 1
     },
     {
@@ -258,7 +282,7 @@ DETECTION_RULES = [
         "pattern": (
             r"\b[A-Za-z0-9_-]*(?:password|passwd|pwd|secret|token|api[_-]?key|"
             r"access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key)\b"
-            r"\s[:=]\s['\"]?([^\s'\",;#]{3,})['\"]?"
+            r"\s*[:=]\s*['\"]?([^\s'\",;#]{3,})['\"]?"
         ),
         "group": 1
     },
@@ -281,7 +305,7 @@ DETECTION_RULES = [
         "probability": "MEDIUM",
         "pattern": (
             r"\b[A-Za-z0-9_-]*(?:username|user[_-]?name|userid|user[_-]?id|login|uid)\b"
-            r"\s[:=]\s['\"]?([^\s'\",;#]{2,})['\"]?"
+            r"\s*[:=]\s*['\"]?([^\s'\",;#]{2,})['\"]?"
         ),
         "group": 1
     },
@@ -646,7 +670,7 @@ def scan_text_content(
         if not keyword:
             continue
         kw_pattern = re.compile(
-            r"\b" + re.escape(keyword) + r"\b\s[:=]\s*['\"]?([^\s'\",;#]{2,})['\"]?",
+            r"\b" + re.escape(keyword) + r"\b\s*[:=]\s*['\"]?([^\s'\",;#]{2,})['\"]?",
             kw_flags
         )
         for match in kw_pattern.finditer(full_text):
@@ -720,7 +744,9 @@ def scan_single_file_safely(
     custom_keywords: Sequence[str],
     auto_detect_on: bool,
     ignore_case: bool,
-    random_tokens_on: bool
+    random_tokens_on: bool,
+    registry_scan: bool = False,
+    raw_hive_scan: bool = False
 ) -> FileScanSummary:
     """Reads and scans one file safely, handling rclone/network timeouts gracefully."""
     max_bytes = MAXIMUM_FILE_SIZE_MB * 1024 * 1024
@@ -731,6 +757,23 @@ def scan_single_file_safely(
         raw_bytes = file_path.read_bytes()
     except (OSError, TimeoutError) as error:
         return FileScanSummary(str(file_path), 0, [], True, f"Read skipped: {error}")
+    if is_hive_file(file_path):
+        if registry_scan:
+            return scan_registry_hive(
+                file_path, compiled_rules, custom_keywords,
+                auto_detect_on, ignore_case, random_tokens_on
+            )
+        if raw_hive_scan:
+            decoded_text = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                findings = scan_text_content(
+                    decoded_text, str(file_path), compiled_rules, custom_keywords,
+                    auto_detect_on, ignore_case, random_tokens_on
+                )
+                return FileScanSummary(str(file_path), file_size, findings, False, "")
+            except Exception as error:
+                return FileScanSummary(str(file_path), file_size, [], True, f"Scan error: {error}")
+        return FileScanSummary(str(file_path), file_size, [], True, "Hive scanning disabled")
     if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
             decoded_text = raw_bytes.decode("utf-16", errors="replace")
@@ -755,6 +798,54 @@ def scan_single_file_safely(
         return FileScanSummary(str(file_path), file_size, [], True, f"Scan error: {error}")
 
 
+def is_hive_file(file_path: Path) -> bool:
+    """Returns True if the file looks like a Windows Registry hive or log."""
+    return file_path.name.upper() in HIVE_FILENAMES_UPPER or file_path.suffix.lower() in HIVE_EXTENSIONS
+
+
+def scan_registry_hive(
+    file_path: Path,
+    compiled_rules: List[dict],
+    custom_keywords: Sequence[str],
+    auto_detect_on: bool,
+    ignore_case: bool,
+    random_tokens_on: bool
+) -> FileScanSummary:
+    """Parses a Registry hive and scans key/value data for sensitive content."""
+    if Registry is None:
+        return FileScanSummary(str(file_path), 0, [], True, "Install python-registry to parse hives")
+    try:
+        registry = Registry.Registry(str(file_path))
+    except Exception as error:
+        return FileScanSummary(str(file_path), 0, [], True, f"Hive parse error: {error}")
+    findings: List[MatchFinding] = []
+    line_number = 0
+    stack = [registry.root()]
+    while stack:
+        key = stack.pop()
+        try:
+            stack.extend(key.subkeys())
+        except Exception:
+            pass
+        for value in key.values():
+            try:
+                data = value.value()
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8", errors="replace")
+                line = f"{key.path()}\\{value.name()} = {data}"
+            except Exception:
+                continue
+            line_number += 1
+            for finding in scan_text_content(
+                line, str(file_path), compiled_rules, custom_keywords,
+                auto_detect_on, ignore_case, random_tokens_on
+            ):
+                finding.line_number = line_number
+                finding.full_line_text = line
+                findings.append(finding)
+    return FileScanSummary(str(file_path), file_path.stat().st_size, findings, False, "")
+
+
 def gather_candidate_files(
     root_folder: Path,
     allowed_extensions: Optional[set],
@@ -762,7 +853,8 @@ def gather_candidate_files(
     skip_excluded_folders: bool,
     exclude_mega_mount: bool,
     mega_mount_path: Path,
-    stop_event: threading.Event
+    stop_event: threading.Event,
+    include_hives: bool = False
 ) -> List[Path]:
     """Walks the folder tree safely, isolating MEGA vs. Local Drive files."""
     if root_folder.is_file():
@@ -797,7 +889,10 @@ def gather_candidate_files(
         dirs[:] = kept_dirs
         for filename in files:
             ext = os.path.splitext(filename)[1].lower()
-            if ext in IGNORED_BINARY_EXTENSIONS:
+            is_hive = filename.upper() in HIVE_FILENAMES_UPPER or ext in HIVE_EXTENSIONS
+            if is_hive and not include_hives:
+                continue
+            if ext in IGNORED_BINARY_EXTENSIONS and not (include_hives and is_hive):
                 continue
             if allowed_extensions is not None and ext not in allowed_extensions:
                 continue
@@ -979,6 +1074,8 @@ class MegaSensitiveHunterApp:
         self.dark_mode_var = tk.BooleanVar(value=START_WITH_DARK_MODE_ON)
         self.dry_run_var = tk.BooleanVar(value=START_WITH_DRY_RUN)
         self.debug_mode_var = tk.BooleanVar(value=START_WITH_DEBUG_MODE)
+        self.registry_scan_var = tk.BooleanVar(value=START_WITH_REGISTRY_SCAN)
+        self.raw_hive_scan_var = tk.BooleanVar(value=START_WITH_RAW_HIVE_SCAN)
         # Determine initial folder based on Toggle 0 (MEGA vs Local Mode)
         default_dir = startup_folder if startup_folder else (
             MEGA_MOUNT_FOLDER if START_IN_MEGA_MODE else LOCAL_DRIVE_ROOT_FOLDER
@@ -1102,6 +1199,7 @@ class MegaSensitiveHunterApp:
         self.build_toggle_row_b()
         self.build_toggle_row_c()
         self.build_toggle_row_d()
+        self.build_toggle_row_e()
 
     def make_toggle_row(self, pady=None) -> tk.Frame:
         """Creates one row of toggle switches inside the blue toggles panel."""
@@ -1147,6 +1245,11 @@ class MegaSensitiveHunterApp:
         row = self.make_toggle_row((4, 0))
         self.make_toggle(row, "10. Dry Run (preview only - save nothing)", self.dry_run_var, padx=(0, 14))
         self.make_toggle(row, "11. Debug Mode (show technical error details)", self.debug_mode_var)
+
+    def build_toggle_row_e(self) -> None:
+        row = self.make_toggle_row((4, 0))
+        self.make_toggle(row, "12. Registry scan (proper parser)", self.registry_scan_var, padx=(0, 14))
+        self.make_toggle(row, "13. Raw hive text scan", self.raw_hive_scan_var)
 
     def build_progress_and_action_bar(self) -> None:
         bar = tk.Frame(self.root, padx=12, pady=6)
@@ -1554,6 +1657,9 @@ class MegaSensitiveHunterApp:
             "skip_excluded": self.skip_excluded_var.get(),
             "exclude_mega_mount": not is_mega,
             "mega_mount_path": mega_path,
+            "include_hives": self.registry_scan_var.get() or self.raw_hive_scan_var.get(),
+            "registry_scan": self.registry_scan_var.get(),
+            "raw_hive_scan": self.raw_hive_scan_var.get(),
         }
         coordinator = threading.Thread(
             target=self.background_scan_coordinator,
@@ -1595,7 +1701,8 @@ class MegaSensitiveHunterApp:
             config["skip_excluded"],
             config["exclude_mega_mount"],
             config["mega_mount_path"],
-            self.stop_scan_event
+            self.stop_scan_event,
+            config["include_hives"]
         )
         total_files = len(candidate_files)
         if total_files == 0 or self.stop_scan_event.is_set():
@@ -1629,7 +1736,9 @@ class MegaSensitiveHunterApp:
                     config["keywords"],
                     config["auto_detect"],
                     config["ignore_case"],
-                    config["random_tokens"]
+                    config["random_tokens"],
+                    config["registry_scan"],
+                    config["raw_hive_scan"]
                 )
                 with results_lock:
                     results.append(summary)
