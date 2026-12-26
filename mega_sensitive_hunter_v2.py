@@ -1,0 +1,1900 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+
+MEGA & LOCAL SENSITIVE DATA HUNTER (mega_sensitive_hunter.py)
+
+What this program does (in plain language):
+This script helps you find passwords, API keys, and personal information
+stored in your files, so you can protect or remove them. It is written for
+people who are new to programming and want a safe, easy-to-use desktop tool.
+
+It opens an Ubuntu desktop window with ZERO pip dependencies.
+Includes a live STORAGE SCOPE SWITCH at the top of the window:
+"MEGA Cloud Drive Only": Restricts browsing & scanning strictly to
+           your rclone MEGA mount (/home/developer/MEGA) and reads 1 file at
+           a time so MEGA never rate-limits your connection.
+"Local Drive Only": Restricts browsing & scanning strictly to your
+           local drive (/home/developer), hiding /home/developer/MEGA completely
+           while enabling fast multi-threaded SSD scanning.
+Highlights every True/False (Yes/No) toggle in BLUE inside the UI and in
+       a clearly marked BLUE TOGGLE ZONE at the top of this file.
+Detects prefixed & standard passwords, secrets, API keys, tokens,
+       usernames, emails, phone numbers, SSNs, and Luhn-validated credit cards.
+Supports live Pause, Resume, Stop, and non-destructive Redaction.
+
+Quick start (about 30 seconds):
+    1. Install Python 3 and Tkinter (setup steps below).
+    2. Run: python3 mega_sensitive_hunter_v2.py
+    3. Click "Browse Folder/File..." to choose a folder, then "Start Scan".
+    You will see: settings and toggles at the top, a list of files with
+    matches on the left, and a preview on the right. Sensitive values are
+    hidden as [REDACTED ...] by default.
+
+Who it is for: anyone who wants to find and protect sensitive data in their
+own files. All advanced options live in the BLUE TOGGLE ZONE below; the
+defaults are safe, so you can simply run it.
+
+One-time setup on Ubuntu:
+    sudo apt update && sudo apt install -y python3-tk
+    chmod +x /home/developer/Documents/mega_sensitive_hunter.py
+    /home/developer/Documents/mega_sensitive_hunter.py
+
+"""
+
+from __future__ import annotations
+
+import bisect
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# ==================================================================
+# Folder Paths & Limits (Customizable Settings)
+# ==================================================================
+MEGA_MOUNT_FOLDER = "/home/developer/MEGA"
+LOCAL_DRIVE_ROOT_FOLDER = "/home/developer"
+
+# Maximum file size to scan in Megabytes (2 MB keeps cloud downloads fast)
+MAXIMUM_FILE_SIZE_MB = 2
+
+# Number of worker threads when Fast Parallel Scanning is turned ON (True/Yes)
+PARALLEL_WORKER_COUNT = 4
+
+# Maximum characters shown per line in the preview box
+MAX_PREVIEW_LINE_CHARACTERS = 400
+
+# Where saved keyword presets are stored in your home folder
+PRESET_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_presets.json"
+
+# Minimum Shannon entropy for a random-looking token to be flagged
+ENTROPY_THRESHOLD = 4.5
+
+# Longest token (in characters) considered for random-token detection
+MAX_TOKEN_LENGTH = 200
+
+# Fraction of control bytes in a file sample that marks it as binary
+BINARY_CONTROL_CHAR_RATIO = 0.30
+
+
+# ==================================================================
+# [BLUE TOGGLE ZONE] - ALL YES/NO (True/False) SWITCHES ARE LISTED HERE
+# Change any value below to True (Yes / ON) or False (No / OFF).
+# Every single switch below can ALSO be toggled live in BLUE inside the UI!
+# ==================================================================
+
+# TOGGLE 0 - Start in MEGA Cloud Drive mode?
+# True  = Yes (Browse & scan ONLY inside /home/developer/MEGA)
+# False = No  (Browse & scan ONLY Local Drive; /home/developer/MEGA is hidden)
+START_IN_MEGA_MODE = True
+
+# TOGGLE 1 - Hide sensitive values with [REDACTED] placeholders?
+# True  = Yes / ON  (Safe mode: masks passwords, keys, and PII on screen)
+# False = No  / OFF (Shows raw unmasked values on screen and in reports)
+START_WITH_REDACTION_ON = True
+
+# TOGGLE 2 - Automatically scan for built-in secrets, usernames & personal data?
+# True  = Yes / ON  (Uses all built-in rules + your custom keywords)
+# False = No  / OFF (Only searches for your custom keywords box)
+START_WITH_AUTO_DETECT_ON = True
+
+# TOGGLE 3 - Ignore UPPERCASE vs lowercase differences when searching?
+# True  = Yes / ON  ("Password" matches "password" and "PASSWORD")
+# False = No  / OFF (Case-sensitive exact letter matching only)
+START_WITH_IGNORE_CASE_ON = True
+
+# TOGGLE 4 - Only show Medium, High, and Critical probability matches?
+# True  = Yes / ON  (Hides Low-probability matches like IPv4 addresses)
+# False = No  / OFF (Shows all matches including Low probability)
+START_WITH_MEDIUM_AND_HIGH_ONLY = True
+
+# TOGGLE 5 - Detect long random-looking token strings (high Shannon entropy)?
+# True  = Yes / ON  (Catches random 24+ character API keys without prefixes)
+# False = No  / OFF (Only uses named rules and custom keywords)
+START_WITH_RANDOM_TOKEN_DETECTION = True
+
+# TOGGLE 6 - Fast Parallel Scanning (multiple files at the same time)?
+# True  = Yes / ON  (Best for Local Drive SSDs; scans 4 files at once)
+# False = No  / OFF (Best for rclone MEGA cloud drive; avoids API rate limits)
+START_WITH_FAST_PARALLEL_SCANNING = False
+
+# TOGGLE 7 - Skip symbolic links (folder shortcuts) so circular links never loop?
+# True  = Yes / ON  (Safe mode: skips symlinks to prevent infinite loops)
+# False = No  / OFF (Follows symbolic links during scans)
+START_WITH_SKIP_SYMBOLIC_LINKS = True
+
+# TOGGLE 8 - Skip noisy system & build folders (.git, node_modules, __pycache__)?
+# True  = Yes / ON  (Skips dependency/cache folders for cleaner results)
+# False = No  / OFF (Scans inside every folder without skipping)
+START_WITH_SKIP_EXCLUDED_FOLDERS = True
+
+# TOGGLE 9 - Start the desktop window in Dark Mode?
+# True  = Yes / ON  (Dark background theme)
+# False = No  / OFF (Bright Light background theme)
+START_WITH_DARK_MODE_ON = False
+
+# TOGGLE 10 - Preview actions without saving anything (exports, presets, shortcuts)?
+# True  = Yes / ON  (Dry run: shows what WOULD happen, writes nothing)
+# False = No  / OFF (Actions really save files)
+START_WITH_DRY_RUN = False
+
+# TOGGLE 11 - Show technical error details when something goes wrong?
+# True  = Yes / ON  (Debug mode: includes full tracebacks in error dialogs)
+# False = No  / OFF (Friendly error messages only)
+START_WITH_DEBUG_MODE = False
+
+# ---------- END OF BLUE TOGGLE ZONE ----------
+
+
+# Default keywords pre-filled in the keyword box
+DEFAULT_CUSTOM_KEYWORDS = [
+    "password", "passwd", "pwd", "secret", "token", "api_key",
+    "access_key", "auth_token", "client_secret", "private_key",
+    "username", "user_name", "userid", "user_id", "login", "uid"
+]
+
+# Binary/media file extensions skipped automatically so videos/images aren't read
+IGNORED_BINARY_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+    ".mp3", ".wav", ".ogg", ".flac", ".mp4", ".mov", ".avi", ".mkv", ".webm",
+    ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".class", ".pyc", ".pyo",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot", ".bin", ".dat", ".iso",
+    ".jar", ".war", ".deb", ".rpm", ".apk", ".dmg"
+}
+
+# Folders skipped when Toggle 8 ("Skip System/Build Folders") is True/ON
+EXCLUDED_FOLDER_NAMES = {
+    ".git", ".hg", ".svn", "node_modules", "vendor", "dist", "build",
+    "__pycache__", ".venv", "venv", ".idea", ".vscode",
+    ".mypy_cache", ".pytest_cache", "coverage", ".next", ".nuxt",
+    "target", "bin", "obj", ".terraform", ".gradle", ".rclone"
+}
+
+# Numeric ranking for probability/severity levels
+PROBABILITY_RANK = {
+    "LOW": 1,
+    "MEDIUM": 2,
+    "HIGH": 3,
+    "CRITICAL": 4
+}
+
+# ==================================================================
+# BUILT-IN DETECTION RULES (SECRETS, USERNAMES & PERSONAL DATA)
+# ==================================================================
+
+DETECTION_RULES = [
+    # --- CRITICAL PROBABILITY ---
+    {
+        "id": "AWS Secret Access Key",
+        "probability": "CRITICAL",
+        "pattern": r"[A-Za-z0-9_]aws[A-Za-z0-9_](?:secret|access)[A-Za-z0-9_]\s[:=]\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?",
+        "group": 1
+    },
+    {
+        "id": "GitHub Token",
+        "probability": "CRITICAL",
+        "pattern": r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b"
+    },
+    {
+        "id": "Stripe Live/Test Key",
+        "probability": "CRITICAL",
+        "pattern": r"\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{16,}\b"
+    },
+    {
+        "id": "Slack Token",
+        "probability": "CRITICAL",
+        "pattern": r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
+    },
+    {
+        "id": "Private Key Block",
+        "probability": "CRITICAL",
+        "pattern": r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    },
+
+    # --- HIGH PROBABILITY ---
+    {
+        "id": "AWS Access Key ID",
+        "probability": "HIGH",
+        "pattern": r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b"
+    },
+    {
+        "id": "Google API Key",
+        "probability": "HIGH",
+        "pattern": r"\bAIza[0-9A-Za-z_-]{35}\b"
+    },
+    {
+        "id": "JWT Token",
+        "probability": "HIGH",
+        "pattern": r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+    },
+    {
+        "id": "Bearer / Basic Auth Header",
+        "probability": "HIGH",
+        "pattern": r"\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{16,})",
+        "group": 1
+    },
+    {
+        "id": "URL With Embedded Credentials",
+        "probability": "HIGH",
+        "pattern": r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s@]+@[^\s'\"]+"
+    },
+    {
+        "id": "Prefixed Password / Secret / Key / Token Assignment",
+        "probability": "HIGH",
+        "pattern": (
+            r"\b[A-Za-z0-9_-]*(?:password|passwd|pwd|secret|token|api[_-]?key|"
+            r"access[_-]?key|auth[_-]?token|client[_-]?secret|private[_-]?key)\b"
+            r"\s[:=]\s['\"]?([^\s'\",;#]{3,})['\"]?"
+        ),
+        "group": 1
+    },
+    {
+        "id": "Credit Card Number (Luhn Validated)",
+        "probability": "HIGH",
+        "pattern": r"\b(?:\d[ -]?){13,19}\b",
+        "validator": "luhn"
+    },
+    {
+        "id": "Social Security Number (SSN)",
+        "probability": "HIGH",
+        "pattern": r"\b\d{3}-\d{2}-\d{4}\b",
+        "validator": "ssn"
+    },
+
+    # --- MEDIUM PROBABILITY ---
+    {
+        "id": "Prefixed Username / Login / UID Assignment",
+        "probability": "MEDIUM",
+        "pattern": (
+            r"\b[A-Za-z0-9_-]*(?:username|user[_-]?name|userid|user[_-]?id|login|uid)\b"
+            r"\s[:=]\s['\"]?([^\s'\",;#]{2,})['\"]?"
+        ),
+        "group": 1
+    },
+    {
+        "id": "Email Address",
+        "probability": "MEDIUM",
+        "pattern": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    },
+    {
+        "id": "Phone Number",
+        "probability": "MEDIUM",
+        "pattern": r"(?<![\d.])(?:\+?\d{1,3}[-.\s]?)?\d{3}[-.\s]?\d{3}[-.\s]?\d{4}(?![\d.])",
+        "validator": "phone"
+    },
+
+    # --- LOW PROBABILITY ---
+    {
+        "id": "IPv4 Address",
+        "probability": "LOW",
+        "pattern": r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"
+    }
+]
+RANDOM_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+
+# Color palettes (with distinct Blue highlights for all toggle switches)
+
+LIGHT_THEME = {
+    "bg": "#f3f4f6",
+    "panel": "#ffffff",
+    "text": "#111827",
+    "entry_bg": "#ffffff",
+    "btn_bg": "#e5e7eb",
+    "btn_fg": "#111827",
+    "scan_bg": "#15803d",
+    "pause_bg": "#b45309",
+    "stop_bg": "#b91c1c",
+    "toggle_blue_fg": "#0369a1",
+    "toggle_blue_bg": "#e0f2fe",
+    "mega_badge": "#0284c7",
+    "local_badge": "#1d4ed8",
+    "tree_bg": "#ffffff",
+    "tree_sel": "#dbeafe",
+    "status_bg": "#e5e7eb"
+}
+DARK_THEME = {
+    "bg": "#18181b",
+    "panel": "#27272a",
+    "text": "#f4f4f5",
+    "entry_bg": "#3f3f46",
+    "btn_bg": "#3f3f46",
+    "btn_fg": "#f4f4f5",
+    "scan_bg": "#16a34a",
+    "pause_bg": "#d97706",
+    "stop_bg": "#dc2626",
+    "toggle_blue_fg": "#38bdf8",
+    "toggle_blue_bg": "#0c4a6e",
+    "mega_badge": "#0284c7",
+    "local_badge": "#2563eb",
+    "tree_bg": "#27272a",
+    "tree_sel": "#1e3a8a",
+    "status_bg": "#27272a"
+}
+
+# ==================================================================
+# PATH SCOPE HELPERS (ENFORCES MEGA VS. LOCAL ISOLATION)
+# ==================================================================
+
+
+def is_path_inside_folder(candidate_path: Path, parent_folder: Path) -> bool:
+    """Returns True if candidate_path is equal to or inside parent_folder."""
+    try:
+        cand_resolved = candidate_path.expanduser().resolve()
+        parent_resolved = parent_folder.expanduser().resolve()
+        return cand_resolved == parent_resolved or parent_resolved in cand_resolved.parents
+    except OSError:
+        cand_str = os.path.abspath(str(candidate_path))
+        parent_str = os.path.abspath(str(parent_folder))
+        return cand_str == parent_str or cand_str.startswith(parent_str + os.sep)
+
+
+# ==================================================================
+# DATA MODELS
+# ==================================================================
+
+
+@dataclass
+class MatchFinding:
+    """Represents a single sensitive item detected on a specific line."""
+    file_path: str
+    line_number: int
+    line_start_col: int
+    line_end_col: int
+    rule_name: str
+    probability: str
+    raw_secret: str
+    full_line_text: str
+    global_start: int
+    global_end: int
+
+
+@dataclass
+class FileScanSummary:
+    """Holds all findings and metadata for one scanned file."""
+    file_path: str
+    size_bytes: int
+    findings: List[MatchFinding] = field(default_factory=list)
+    skipped: bool = False
+    skip_reason: str = ""
+
+    def filtered_findings(self, med_high_only: bool) -> List[MatchFinding]:
+        """Returns findings matching the active Medium & High+ probability filter."""
+        if not med_high_only:
+            return list(self.findings)
+        return [finding for finding in self.findings if PROBABILITY_RANK.get(finding.probability, 0) >= 2]
+
+    def highest_probability(self, med_high_only: bool = False) -> str:
+        """Returns the highest probability label among visible findings in this file."""
+        relevant = self.filtered_findings(med_high_only)
+        if not relevant:
+            return "NONE"
+        best = max(relevant, key=lambda finding: PROBABILITY_RANK.get(finding.probability, 0))
+        return best.probability
+
+
+# ==================================================================
+# VALIDATION & TEXT ANALYSIS FUNCTIONS
+# ==================================================================
+
+
+def passes_luhn_credit_card_check(candidate_text: str) -> bool:
+    """Validates credit card numbers using the Luhn checksum formula."""
+    digits = [int(ch) for ch in candidate_text if ch.isdigit()]
+    if not (13 <= len(digits) <= 19) or len(set(digits)) == 1:
+        return False
+    checksum = 0
+    parity = len(digits) % 2
+    for idx, digit in enumerate(digits):
+        if idx % 2 == parity:
+            digit *= 2
+        if digit > 9:
+            digit -= 9
+        checksum += digit
+    return (checksum % 10) == 0
+
+
+def is_valid_ssn_format(ssn_text: str) -> bool:
+    """Verifies that a 9-digit SSN does not use invalid area/group/serial zeros."""
+    parts = ssn_text.split("-")
+    if len(parts) != 3:
+        return False
+    area, group, serial = parts
+    if area in ("000", "666") or area.startswith("9"):
+        return False
+    if group == "00" or serial == "0000":
+        return False
+    return True
+
+
+def is_plausible_phone_number(phone_text: str) -> bool:
+    """Verifies a 10-digit North American phone number has a valid area code."""
+    digits = "".join(ch for ch in phone_text if ch.isdigit())
+    if len(digits) == 11 and digits[0] == "1":
+        digits = digits[1:]
+    if len(digits) != 10:
+        return False
+    return digits[0] not in ("0", "1")
+
+
+def calculate_randomness_entropy(text: str) -> float:
+    """Calculates Shannon entropy (randomness score) to spot generated API tokens."""
+    if not text:
+        return 0.0
+    counts: Dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = len(text)
+    return -sum((freq / length) * math.log2(freq / length) for freq in counts.values())
+
+
+def get_line_start_positions(full_text: str) -> List[int]:
+    """Finds the starting character index of every line in the file."""
+    starts = [0]
+    for match in re.finditer("\n", full_text):
+        starts.append(match.end())
+    return starts
+
+
+def index_to_line_and_column(line_starts: List[int], char_index: int) -> Tuple[int, int]:
+    """Converts a global character index into (1-based line_number, 0-based column)."""
+    line_idx = bisect.bisect_right(line_starts, char_index) - 1
+    return line_idx + 1, char_index - line_starts[line_idx]
+
+
+def extract_single_line(full_text: str, line_starts: List[int], line_number: int) -> str:
+    """Returns the text of a single line without newline endings."""
+    start = line_starts[line_number - 1]
+    end = line_starts[line_number] if line_number < len(line_starts) else len(full_text)
+    return full_text[start:end].rstrip("\r\n")
+
+
+def parse_comma_separated_keywords(raw_text: str) -> List[str]:
+    """Splits and deduplicates comma-separated keywords entered by the user."""
+    seen = set()
+    result = []
+    for item in raw_text.split(","):
+        word = item.strip()
+        if word and word.lower() not in seen:
+            seen.add(word.lower())
+            result.append(word)
+    return result
+
+
+def parse_extension_filter_box(raw_text: str) -> Optional[set]:
+    """Converts '.txt, .log, env' into a normalized set of extensions or None."""
+    cleaned = raw_text.replace(",", " ").strip()
+    if not cleaned:
+        return None
+    exts = set()
+    for part in cleaned.split():
+        ext = part.strip().lower()
+        if ext:
+            exts.add(ext if ext.startswith(".") else "." + ext)
+    return exts or None
+
+
+def compile_all_rules(ignore_case: bool) -> List[dict]:
+    """Pre-compiles all detection regex patterns once for fast scanning."""
+    flags = re.IGNORECASE if ignore_case else 0
+    compiled = []
+    for rule in DETECTION_RULES:
+        entry = dict(rule)
+        entry["compiled"] = re.compile(rule["pattern"], flags)
+        compiled.append(entry)
+    return compiled
+
+
+# ==================================================================
+# SAFE INTERVAL-MERGING REDACTION ENGINE
+# ==================================================================
+
+
+def redact_line_safely(line_text: str, line_findings: Sequence[MatchFinding], redact_on: bool) -> str:
+    """
+    Replaces every matched span on a line with '[REDACTED ...]'.
+    Merges overlapping spans first so adjacent or nested matches never leak text.
+    """
+    if not redact_on or not line_findings:
+        return line_text
+    line_len = len(line_text)
+    intervals: List[Tuple[int, int, str]] = []
+    for finding in line_findings:
+        start = max(0, min(finding.line_start_col, line_len))
+        end = max(start, min(finding.line_end_col, line_len))
+        if end > start:
+            if "Email" in finding.rule_name:
+                label = "[REDACTED EMAIL]"
+            elif "Card" in finding.rule_name or "SSN" in finding.rule_name:
+                label = "[REDACTED PII]"
+            elif "Keyword" in finding.rule_name:
+                label = "[REDACTED KEYWORD]"
+            else:
+                label = "[REDACTED SECRET]"
+            intervals.append((start, end, label))
+    if not intervals:
+        return line_text
+    intervals.sort(key=lambda item: (item[0], -item[1]))
+    merged: List[Tuple[int, int, str]] = [intervals[0]]
+    for cur_start, cur_end, cur_label in intervals[1:]:
+        prev_start, prev_end, prev_label = merged[-1]
+        if cur_start <= prev_end:
+            combined_label = prev_label if prev_label == cur_label else "[REDACTED SENSITIVE]"
+            merged[-1] = (prev_start, max(prev_end, cur_end), combined_label)
+        else:
+            merged.append((cur_start, cur_end, cur_label))
+    parts: List[str] = []
+    cursor = 0
+    for start, end, label in merged:
+        parts.append(line_text[cursor:start])
+        parts.append(label)
+        cursor = end
+    parts.append(line_text[cursor:])
+    return "".join(parts)
+
+
+# ==================================================================
+# FILE & TEXT SCANNING ENGINE
+# ==================================================================
+
+
+def scan_text_content(
+    full_text: str,
+    file_path_str: str,
+    compiled_rules: List[dict],
+    custom_keywords: Sequence[str],
+    auto_detect_on: bool,
+    ignore_case: bool,
+    random_tokens_on: bool
+) -> List[MatchFinding]:
+    """Scans decoded text for rules, prefixed keywords, and random tokens."""
+    findings: List[MatchFinding] = []
+    line_starts = get_line_start_positions(full_text)
+    covered_spans: List[Tuple[int, int]] = []
+
+    # 1. Built-in rules (prefixed secrets, usernames, emails, SSNs, credit cards)
+    if auto_detect_on:
+        for rule in compiled_rules:
+            group_idx = rule.get("group", 0)
+            for match in rule["compiled"].finditer(full_text):
+                try:
+                    matched_val = match.group(group_idx)
+                except IndexError:
+                    continue
+                if not matched_val:
+                    continue
+                validator = rule.get("validator")
+                if validator == "luhn" and not passes_luhn_credit_card_check(matched_val):
+                    continue
+                if validator == "ssn" and not is_valid_ssn_format(matched_val):
+                    continue
+                if validator == "phone" and not is_plausible_phone_number(matched_val):
+                    continue
+                g_start, g_end = match.span(group_idx)
+                line_num, col_start = index_to_line_and_column(line_starts, g_start)
+                line_str = extract_single_line(full_text, line_starts, line_num)
+                col_end = min(col_start + len(matched_val), len(line_str))
+                findings.append(MatchFinding(
+                    file_path=file_path_str,
+                    line_number=line_num,
+                    line_start_col=col_start,
+                    line_end_col=col_end,
+                    rule_name=rule["id"],
+                    probability=rule["probability"],
+                    raw_secret=matched_val,
+                    full_line_text=line_str,
+                    global_start=g_start,
+                    global_end=g_end
+                ))
+                covered_spans.append((g_start, g_end))
+
+    # 2. Custom keywords (including prefixed identifiers like MY_DB_PASSWORD)
+    kw_flags = re.IGNORECASE if ignore_case else 0
+    for keyword in custom_keywords:
+        if not keyword:
+            continue
+        kw_pattern = re.compile(r"[A-Za-z0-9_]*" + re.escape(keyword), kw_flags)
+        for match in kw_pattern.finditer(full_text):
+            g_start, g_end = match.span()
+            matched_val = match.group(0)
+            line_num, col_start = index_to_line_and_column(line_starts, g_start)
+            line_str = extract_single_line(full_text, line_starts, line_num)
+            col_end = min(col_start + len(matched_val), len(line_str))
+            findings.append(MatchFinding(
+                file_path=file_path_str,
+                line_number=line_num,
+                line_start_col=col_start,
+                line_end_col=col_end,
+                rule_name=f"Keyword ({keyword})",
+                probability="MEDIUM",
+                raw_secret=matched_val,
+                full_line_text=line_str,
+                global_start=g_start,
+                global_end=g_end
+            ))
+            covered_spans.append((g_start, g_end))
+
+    # 3. High-entropy random tokens
+    if auto_detect_on and random_tokens_on:
+        for match in RANDOM_TOKEN_PATTERN.finditer(full_text):
+            token_str = match.group(0)
+            if len(token_str) > MAX_TOKEN_LENGTH:
+                continue
+            if not (any(char.isdigit() for char in token_str) and any(char.isalpha() for char in token_str)):
+                continue
+            if calculate_randomness_entropy(token_str) < ENTROPY_THRESHOLD:
+                continue
+            g_start, g_end = match.span()
+            if any(g_start < end and start < g_end for start, end in covered_spans):
+                continue
+            line_num, col_start = index_to_line_and_column(line_starts, g_start)
+            line_str = extract_single_line(full_text, line_starts, line_num)
+            col_end = min(col_start + len(token_str), len(line_str))
+            findings.append(MatchFinding(
+                file_path=file_path_str,
+                line_number=line_num,
+                line_start_col=col_start,
+                line_end_col=col_end,
+                rule_name="High-Entropy Random Token",
+                probability="MEDIUM",
+                raw_secret=token_str,
+                full_line_text=line_str,
+                global_start=g_start,
+                global_end=g_end
+            ))
+    findings.sort(key=lambda f: (f.line_number, f.line_start_col, -PROBABILITY_RANK.get(f.probability, 0)))
+    return findings
+
+
+def is_binary_data(raw_bytes: bytes) -> bool:
+    """Checks for null bytes or high control-character density to skip binary files."""
+    sample = raw_bytes[:8192]
+    if not sample:
+        return False
+    if b"\x00" in sample:
+        return True
+    control_chars = sum(1 for byte in sample if byte < 32 and byte not in (9, 10, 13))
+    return (control_chars / len(sample)) > BINARY_CONTROL_CHAR_RATIO
+
+
+def scan_single_file_safely(
+    file_path: Path,
+    compiled_rules: List[dict],
+    custom_keywords: Sequence[str],
+    auto_detect_on: bool,
+    ignore_case: bool,
+    random_tokens_on: bool
+) -> FileScanSummary:
+    """Reads and scans one file safely, handling rclone/network timeouts gracefully."""
+    max_bytes = MAXIMUM_FILE_SIZE_MB * 1024 * 1024
+    try:
+        file_size = file_path.stat().st_size
+        if file_size > max_bytes:
+            return FileScanSummary(str(file_path), file_size, [], True, "Exceeds size limit")
+        raw_bytes = file_path.read_bytes()
+    except (OSError, TimeoutError) as error:
+        return FileScanSummary(str(file_path), 0, [], True, f"Read skipped: {error}")
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            decoded_text = raw_bytes.decode("utf-16", errors="replace")
+        except UnicodeError:
+            return FileScanSummary(str(file_path), file_size, [], True, "Unreadable UTF-16")
+    elif is_binary_data(raw_bytes):
+        return FileScanSummary(str(file_path), file_size, [], True, "Binary file skipped")
+    else:
+        decoded_text = raw_bytes.decode("utf-8", errors="replace")
+    try:
+        findings = scan_text_content(
+            decoded_text,
+            str(file_path),
+            compiled_rules,
+            custom_keywords,
+            auto_detect_on,
+            ignore_case,
+            random_tokens_on
+        )
+        return FileScanSummary(str(file_path), file_size, findings, False, "")
+    except Exception as error:  # noqa: BLE001
+        return FileScanSummary(str(file_path), file_size, [], True, f"Scan error: {error}")
+
+
+def gather_candidate_files(
+    root_folder: Path,
+    allowed_extensions: Optional[set],
+    skip_symlinks: bool,
+    skip_excluded_folders: bool,
+    exclude_mega_mount: bool,
+    mega_mount_path: Path,
+    stop_event: threading.Event
+) -> List[Path]:
+    """Walks the folder tree safely, isolating MEGA vs. Local Drive files."""
+    if root_folder.is_file():
+        if exclude_mega_mount and is_path_inside_folder(root_folder, mega_mount_path):
+            return []
+        return [root_folder]
+    candidate_files: List[Path] = []
+    visited_real_paths = set()
+    for current_root, dirs, files in os.walk(root_folder, followlinks=not skip_symlinks):
+        if stop_event.is_set():
+            break
+        current_root_path = Path(current_root)
+        # In Local Drive Only mode, completely skip the MEGA mount folder
+        if exclude_mega_mount and is_path_inside_folder(current_root_path, mega_mount_path):
+            dirs[:] = []
+            continue
+        try:
+            real_dir = os.path.realpath(current_root)
+        except OSError:
+            real_dir = current_root
+        if real_dir in visited_real_paths:
+            dirs[:] = []
+            continue
+        visited_real_paths.add(real_dir)
+        kept_dirs = []
+        for folder_name in dirs:
+            if skip_excluded_folders and folder_name in EXCLUDED_FOLDER_NAMES:
+                continue
+            if exclude_mega_mount and is_path_inside_folder(current_root_path / folder_name, mega_mount_path):
+                continue
+            kept_dirs.append(folder_name)
+        dirs[:] = kept_dirs
+        for filename in files:
+            ext = os.path.splitext(filename)[1].lower()
+            if ext in IGNORED_BINARY_EXTENSIONS:
+                continue
+            if allowed_extensions is not None and ext not in allowed_extensions:
+                continue
+            full_path = current_root_path / filename
+            if skip_symlinks and full_path.is_symlink():
+                continue
+            candidate_files.append(full_path)
+    return candidate_files
+
+
+# ==================================================================
+# GRAPHICAL USER INTERFACE (TKINTER DESKTOP WINDOW)
+# ==================================================================
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+except ImportError:
+    print("Tkinter is missing. Install it on Ubuntu with: sudo apt update && sudo apt install -y python3-tk")
+    sys.exit(1)
+
+
+class ScopedFolderBrowserDialog(tk.Toplevel):
+    """
+    A scoped folder/file browser dialog that strictly shows ONLY folders and files
+    inside MEGA when in MEGA Mode, or ONLY local folders/files (hiding MEGA)
+    when in Local Drive Only mode.
+    """
+
+    def __init__(self, parent: tk.Tk, mega_mode: bool, mega_path: Path, local_root: Path, initial_dir: str) -> None:
+        super().__init__(parent)
+        self.mega_mode = mega_mode
+        self.mega_path = mega_path.expanduser()
+        self.local_root = local_root.expanduser()
+        self.selected_folder: Optional[str] = None
+        mode_label = "MEGA Cloud Drive Only" if mega_mode else "Local Drive Only (MEGA Hidden)"
+        self.title(f"Select Folder or File — {mode_label}")
+        self.geometry("700x500")
+        self.minsize(540, 400)
+        self.transient(parent)
+        self.grab_set()
+        start_path = Path(initial_dir).expanduser() if initial_dir else (self.mega_path if mega_mode else self.local_root)
+        if start_path.is_file():
+            start_path = start_path.parent
+        if mega_mode:
+            if not is_path_inside_folder(start_path, self.mega_path) or not start_path.exists():
+                start_path = self.mega_path
+        else:
+            if is_path_inside_folder(start_path, self.mega_path) or not start_path.exists():
+                start_path = self.local_root
+        self.current_path = start_path
+        nav = tk.Frame(self, padx=10, pady=8)
+        nav.pack(side="top", fill="x")
+        self.up_btn = tk.Button(nav, text="Up One Folder", command=self.go_up_folder)
+        self.up_btn.pack(side="left")
+        self.path_lbl = tk.Label(nav, text=str(self.current_path), anchor="w", padx=10, font=("TkFixedFont", 9))
+        self.path_lbl.pack(side="left", fill="x", expand=True)
+        list_frame = tk.Frame(self, padx=10, pady=4)
+        list_frame.pack(side="top", fill="both", expand=True)
+        self.listbox = tk.Listbox(list_frame, font=("TkDefaultFont", 10))
+        self.listbox.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview)
+        scroll.pack(side="right", fill="y")
+        self.listbox.configure(yscrollcommand=scroll.set)
+        self.listbox.bind("<Double-1>", self.on_item_double_click)
+        bottom = tk.Frame(self, padx=10, pady=10)
+        bottom.pack(side="bottom", fill="x")
+        info = tk.Label(
+            bottom,
+            text="Double-click a [FOLDER] to enter it, or click 'Select Folder / File' to scan.",
+            fg="#4b5563"
+        )
+        info.pack(side="left")
+        cancel_btn = tk.Button(bottom, text="Cancel", width=10, command=self.destroy)
+        cancel_btn.pack(side="right", padx=(6, 0))
+        select_btn = tk.Button(
+            bottom, text="Select Folder / File", width=20,
+            bg="#15803d", fg="white", font=("TkDefaultFont", 9, "bold"),
+            command=self.confirm_selection
+        )
+        select_btn.pack(side="right")
+        self.populate_directory_listing()
+
+    def populate_directory_listing(self) -> None:
+        self.listbox.delete(0, "end")
+        self.path_lbl.config(text=str(self.current_path))
+        if self.mega_mode and self.current_path.resolve() == self.mega_path.resolve():
+            self.up_btn.config(state="disabled")
+        elif not self.mega_mode and self.current_path.parent == self.current_path:
+            self.up_btn.config(state="disabled")
+        else:
+            self.up_btn.config(state="normal")
+        if not self.current_path.exists():
+            self.listbox.insert("end", f"(Folder not found: {self.current_path})")
+            return
+        try:
+            entries = sorted(self.current_path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError as error:
+            self.listbox.insert("end", f"(Cannot read folder: {error})")
+            return
+        for entry in entries:
+            if not self.mega_mode and is_path_inside_folder(entry, self.mega_path):
+                continue
+            if entry.is_dir():
+                self.listbox.insert("end", f"[FOLDER]  {entry.name}")
+            else:
+                self.listbox.insert("end", f"[FILE]    {entry.name}")
+
+    def go_up_folder(self) -> None:
+        parent = self.current_path.parent
+        if self.mega_mode and not is_path_inside_folder(parent, self.mega_path):
+            return
+        self.current_path = parent
+        self.populate_directory_listing()
+
+    def on_item_double_click(self, _event=None) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        item_text = self.listbox.get(sel[0])
+        if item_text.startswith("[FOLDER]  "):
+            folder_name = item_text[len("[FOLDER]  "):]
+            next_path = self.current_path / folder_name
+            if not self.mega_mode and is_path_inside_folder(next_path, self.mega_path):
+                return
+            self.current_path = next_path
+            self.populate_directory_listing()
+        elif item_text.startswith("[FILE]    "):
+            file_name = item_text[len("[FILE]    "):]
+            self.selected_folder = str(self.current_path / file_name)
+            self.destroy()
+
+    def confirm_selection(self) -> None:
+        sel = self.listbox.curselection()
+        if sel:
+            item_text = self.listbox.get(sel[0])
+            if item_text.startswith("[FOLDER]  "):
+                self.selected_folder = str(self.current_path / item_text[len("[FOLDER]  "):])
+                self.destroy()
+                return
+            if item_text.startswith("[FILE]    "):
+                self.selected_folder = str(self.current_path / item_text[len("[FILE]    "):])
+                self.destroy()
+                return
+        self.selected_folder = str(self.current_path)
+        self.destroy()
+
+
+class MegaSensitiveHunterApp:
+    """Desktop GUI with Blue Toggle Switches, MEGA vs Local Isolation, and Redaction."""
+
+    def __init__(self, root: tk.Tk, startup_folder: str) -> None:
+        self.root = root
+        self.root.title("MEGA & Local Sensitive Data Hunter — Ubuntu Scanner")
+        self.root.geometry("1340x910")
+        self.root.minsize(1060, 720)
+        # Threading & scan state
+        self.stop_scan_event = threading.Event()
+        self.pause_scan_event = threading.Event()
+        self.pause_scan_event.set()
+        self.ui_queue: "queue.Queue[tuple]" = queue.Queue()
+        self.scan_in_progress = False
+        self.scan_is_paused = False
+        # Stored results
+        self.all_file_results: List[FileScanSummary] = []
+        self.displayed_results: List[FileScanSummary] = []
+        self.currently_selected_file: Optional[FileScanSummary] = None
+        self.themed_widgets: List[Tuple[tk.Widget, str]] = []
+        # --- ALL 10 BLUE TOGGLE SWITCHES BOUND TO LIVE UI VARIABLES ---
+        self.mega_mode_var = tk.BooleanVar(value=START_IN_MEGA_MODE)
+        self.redact_on_var = tk.BooleanVar(value=START_WITH_REDACTION_ON)
+        self.auto_detect_var = tk.BooleanVar(value=START_WITH_AUTO_DETECT_ON)
+        self.ignore_case_var = tk.BooleanVar(value=START_WITH_IGNORE_CASE_ON)
+        self.med_high_only_var = tk.BooleanVar(value=START_WITH_MEDIUM_AND_HIGH_ONLY)
+        self.random_tokens_var = tk.BooleanVar(value=START_WITH_RANDOM_TOKEN_DETECTION)
+        self.parallel_scan_var = tk.BooleanVar(value=START_WITH_FAST_PARALLEL_SCANNING)
+        self.skip_symlinks_var = tk.BooleanVar(value=START_WITH_SKIP_SYMBOLIC_LINKS)
+        self.skip_excluded_var = tk.BooleanVar(value=START_WITH_SKIP_EXCLUDED_FOLDERS)
+        self.dark_mode_var = tk.BooleanVar(value=START_WITH_DARK_MODE_ON)
+        self.dry_run_var = tk.BooleanVar(value=START_WITH_DRY_RUN)
+        self.debug_mode_var = tk.BooleanVar(value=START_WITH_DEBUG_MODE)
+        # Determine initial folder based on Toggle 0 (MEGA vs Local Mode)
+        default_dir = startup_folder if startup_folder else (
+            MEGA_MOUNT_FOLDER if START_IN_MEGA_MODE else LOCAL_DRIVE_ROOT_FOLDER
+        )
+        self.folder_var = tk.StringVar(value=default_dir)
+        self.keywords_var = tk.StringVar(value=", ".join(DEFAULT_CUSTOM_KEYWORDS))
+        self.extensions_var = tk.StringVar(value="")
+        self.status_message_var = tk.StringVar(
+            value=f"Ready ({'MEGA Cloud Drive' if START_IN_MEGA_MODE else 'Local Drive Only'} mode)."
+        )
+        self.progress_percent_var = tk.DoubleVar(value=0.0)
+        self.build_storage_mode_banner()
+        self.build_top_folder_bar()
+        self.build_keywords_and_filter_bar()
+        self.build_all_blue_toggles_panel()
+        self.build_progress_and_action_bar()
+        self.build_split_results_area()
+        self.build_bottom_status_bar()
+        self.apply_color_theme()
+        self.root.protocol("WM_DELETE_WINDOW", self.handle_window_close)
+
+    # ------------------------------------------------------------------
+    # UI LAYOUT BUILDERS
+    # ------------------------------------------------------------------
+
+    def build_storage_mode_banner(self) -> None:
+        """Prominent Blue Toggle Switch for MEGA Cloud Drive Only vs. Local Drive Only."""
+        banner = tk.Frame(self.root, padx=12, pady=8)
+        banner.pack(side="top", fill="x")
+        self.register_widget(banner, "blue_box")
+        title = tk.Label(banner, text="[TOGGLE 0] Storage Scope:", font=("TkDefaultFont", 10, "bold"))
+        title.pack(side="left", padx=(0, 10))
+        self.register_widget(title, "blue_lbl")
+        self.mega_radio = tk.Radiobutton(
+            banner,
+            text=f"MEGA Cloud Drive Only ({MEGA_MOUNT_FOLDER})",
+            variable=self.mega_mode_var,
+            value=True,
+            command=self.on_storage_mode_switched,
+            font=("TkDefaultFont", 10, "bold")
+        )
+        self.mega_radio.pack(side="left", padx=(0, 18))
+        self.register_widget(self.mega_radio, "blue_chk")
+        self.local_radio = tk.Radiobutton(
+            banner,
+            text=f"Local Drive Only (Excludes {MEGA_MOUNT_FOLDER})",
+            variable=self.mega_mode_var,
+            value=False,
+            command=self.on_storage_mode_switched,
+            font=("TkDefaultFont", 10, "bold")
+        )
+        self.local_radio.pack(side="left")
+        self.register_widget(self.local_radio, "blue_chk")
+        self.mode_badge = tk.Label(
+            banner,
+            text="ACTIVE: MEGA CLOUD",
+            fg="white",
+            font=("TkDefaultFont", 9, "bold"),
+            padx=10,
+            pady=3
+        )
+        self.mode_badge.pack(side="right")
+
+    def build_top_folder_bar(self) -> None:
+        bar = tk.Frame(self.root, padx=12, pady=6)
+        bar.pack(side="top", fill="x")
+        self.register_widget(bar, "bg")
+        browse_btn = tk.Button(bar, text="Browse Folder/File...", width=17, command=self.browse_folder)
+        browse_btn.pack(side="left")
+        self.register_widget(browse_btn, "btn")
+        self.target_lbl = tk.Label(bar, text="Target Path:")
+        self.target_lbl.pack(side="left", padx=(10, 6))
+        self.register_widget(self.target_lbl, "lbl")
+        entry = tk.Entry(bar, textvariable=self.folder_var)
+        entry.pack(side="left", fill="x", expand=True)
+        self.register_widget(entry, "entry")
+        shortcut_btn = tk.Button(
+            bar, text="Create Desktop Shortcut", command=self.create_ubuntu_desktop_shortcut
+        )
+        shortcut_btn.pack(side="right", padx=(8, 0))
+        self.register_widget(shortcut_btn, "btn")
+
+    def build_keywords_and_filter_bar(self) -> None:
+        panel = tk.Frame(self.root, padx=12, pady=4)
+        panel.pack(side="top", fill="x")
+        self.register_widget(panel, "bg")
+        row1 = tk.Frame(panel)
+        row1.pack(side="top", fill="x")
+        self.register_widget(row1, "bg")
+        keyword_label = tk.Label(row1, text="Keywords (comma-separated):")
+        keyword_label.pack(side="left")
+        self.register_widget(keyword_label, "lbl")
+        keyword_entry = tk.Entry(row1, textvariable=self.keywords_var)
+        keyword_entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.register_widget(keyword_entry, "entry")
+        save_btn = tk.Button(row1, text="Save Preset", command=self.save_keyword_preset)
+        save_btn.pack(side="left", padx=(0, 6))
+        self.register_widget(save_btn, "btn")
+        load_btn = tk.Button(row1, text="Load Preset", command=self.load_keyword_preset)
+        load_btn.pack(side="left")
+        self.register_widget(load_btn, "btn")
+        row2 = tk.Frame(panel)
+        row2.pack(side="top", fill="x", pady=(6, 0))
+        self.register_widget(row2, "bg")
+        extension_label = tk.Label(row2, text="File Extensions Filter (e.g. .txt, .log, .env — blank = all):")
+        extension_label.pack(side="left")
+        self.register_widget(extension_label, "lbl")
+        extension_entry = tk.Entry(row2, textvariable=self.extensions_var, width=32)
+        extension_entry.pack(side="left", padx=(8, 0))
+        self.register_widget(extension_entry, "entry")
+
+    def build_all_blue_toggles_panel(self) -> None:
+        """Exposes every single True/False feature switch highlighted in BLUE inside the UI."""
+        self.toggles_box = tk.LabelFrame(
+            self.root, text=" BLUE TOGGLE SWITCHES — Turn Any Feature ON (True) or OFF (False) ",
+            padx=10, pady=6, font=("TkDefaultFont", 9, "bold")
+        )
+        self.toggles_box.pack(side="top", fill="x", padx=12, pady=(6, 4))
+        self.register_widget(self.toggles_box, "blue_box")
+        row_a = tk.Frame(self.toggles_box)
+        row_a.pack(side="top", fill="x")
+        self.register_widget(row_a, "blue_box")
+        toggle_1 = tk.Checkbutton(
+            row_a, text="1. Redact Sensitive Values (ON/OFF)",
+            variable=self.redact_on_var, command=self.on_live_redact_toggle,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_1.pack(side="left", padx=(0, 16))
+        self.register_widget(toggle_1, "blue_chk")
+        toggle_2 = tk.Checkbutton(
+            row_a, text="2. Show Medium & High+ Probability Only",
+            variable=self.med_high_only_var, command=self.on_live_probability_filter_toggle,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_2.pack(side="left", padx=(0, 16))
+        self.register_widget(toggle_2, "blue_chk")
+        toggle_3 = tk.Checkbutton(
+            row_a, text="3. Dark Mode Theme",
+            variable=self.dark_mode_var, command=self.apply_color_theme,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_3.pack(side="left")
+        self.register_widget(toggle_3, "blue_chk")
+        row_b = tk.Frame(self.toggles_box)
+        row_b.pack(side="top", fill="x", pady=(4, 0))
+        self.register_widget(row_b, "blue_box")
+        toggle_4 = tk.Checkbutton(
+            row_b, text="4. Auto-Detect Secrets, Usernames & PII",
+            variable=self.auto_detect_var,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_4.pack(side="left", padx=(0, 14))
+        self.register_widget(toggle_4, "blue_chk")
+        toggle_5 = tk.Checkbutton(
+            row_b, text="5. Ignore Upper/Lower Case",
+            variable=self.ignore_case_var,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_5.pack(side="left", padx=(0, 14))
+        self.register_widget(toggle_5, "blue_chk")
+        toggle_6 = tk.Checkbutton(
+            row_b, text="6. Detect Random Tokens (Entropy)",
+            variable=self.random_tokens_var,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_6.pack(side="left")
+        self.register_widget(toggle_6, "blue_chk")
+        row_c = tk.Frame(self.toggles_box)
+        row_c.pack(side="top", fill="x", pady=(4, 0))
+        self.register_widget(row_c, "blue_box")
+        toggle_7 = tk.Checkbutton(
+            row_c, text="7. Fast Parallel Scan (Auto-OFF for MEGA, Auto-ON for Local)",
+            variable=self.parallel_scan_var,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_7.pack(side="left", padx=(0, 14))
+        self.register_widget(toggle_7, "blue_chk")
+        toggle_8 = tk.Checkbutton(
+            row_c, text="8. Skip Symbolic Links (Loop Protection)",
+            variable=self.skip_symlinks_var,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_8.pack(side="left", padx=(0, 14))
+        self.register_widget(toggle_8, "blue_chk")
+        toggle_9 = tk.Checkbutton(
+            row_c, text="9. Skip System/Build Folders (.git, node_modules)",
+            variable=self.skip_excluded_var,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        toggle_9.pack(side="left")
+        self.register_widget(toggle_9, "blue_chk")
+        row_d = tk.Frame(self.toggles_box)
+        row_d.pack(side="top", fill="x", pady=(4, 0))
+        self.register_widget(row_d, "blue_box")
+        dry_run_check = tk.Checkbutton(
+            row_d, text="10. Dry Run (preview only - save nothing)",
+            variable=self.dry_run_var,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        dry_run_check.pack(side="left", padx=(0, 14))
+        self.register_widget(dry_run_check, "blue_chk")
+        debug_check = tk.Checkbutton(
+            row_d, text="11. Debug Mode (show technical error details)",
+            variable=self.debug_mode_var,
+            font=("TkDefaultFont", 9, "bold")
+        )
+        debug_check.pack(side="left")
+        self.register_widget(debug_check, "blue_chk")
+
+    def build_progress_and_action_bar(self) -> None:
+        bar = tk.Frame(self.root, padx=12, pady=6)
+        bar.pack(side="top", fill="x")
+        self.register_widget(bar, "bg")
+        self.start_btn = tk.Button(
+            bar, text="Start Scan", command=self.start_scan,
+            font=("TkDefaultFont", 10, "bold"), fg="white", padx=14, pady=4
+        )
+        self.start_btn.pack(side="left")
+        self.register_widget(self.start_btn, "scan_btn")
+        self.pause_btn = tk.Button(
+            bar, text="Pause Scan", command=self.toggle_pause_scan,
+            font=("TkDefaultFont", 10, "bold"), fg="white", padx=12, pady=4,
+            state="disabled"
+        )
+        self.pause_btn.pack(side="left", padx=(8, 0))
+        self.register_widget(self.pause_btn, "pause_btn")
+        self.stop_btn = tk.Button(
+            bar, text="Stop Scan", command=self.stop_scan,
+            font=("TkDefaultFont", 10, "bold"), fg="white", padx=12, pady=4,
+            state="disabled"
+        )
+        self.stop_btn.pack(side="left", padx=(8, 0))
+        self.register_widget(self.stop_btn, "stop_btn")
+        export_btn = tk.Button(
+            bar, text="Export Report (.txt)", command=self.export_report_to_file,
+            padx=10, pady=4
+        )
+        export_btn.pack(side="left", padx=(16, 16))
+        self.register_widget(export_btn, "btn")
+        self.progress_bar = ttk.Progressbar(
+            bar, variable=self.progress_percent_var, maximum=100.0, mode="determinate"
+        )
+        self.progress_bar.pack(side="left", fill="x", expand=True)
+
+    def build_split_results_area(self) -> None:
+        container = tk.Frame(self.root, padx=12, pady=6)
+        container.pack(side="top", fill="both", expand=True)
+        self.register_widget(container, "bg")
+        self.paned = tk.PanedWindow(container, orient="horizontal", sashwidth=6, sashrelief="raised")
+        self.paned.pack(fill="both", expand=True)
+        self.register_widget(self.paned, "bg")
+        left = tk.Frame(self.paned)
+        self.paned.add(left, minsize=420, stretch="always")
+        self.register_widget(left, "panel")
+        left_title = tk.Label(
+            left, text="Matching Files (Click a row to inspect)",
+            font=("TkDefaultFont", 10, "bold"), anchor="w"
+        )
+        left_title.pack(side="top", fill="x", padx=6, pady=(6, 4))
+        self.register_widget(left_title, "panel_lbl")
+        tree_frame = tk.Frame(left)
+        tree_frame.pack(side="top", fill="both", expand=True, padx=6, pady=(0, 6))
+        self.register_widget(tree_frame, "panel")
+        columns = ("probability", "file_name", "matches", "folder")
+        self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="browse")
+        self.tree.heading("probability", text="Probability")
+        self.tree.heading("file_name", text="File Name")
+        self.tree.heading("matches", text="Matches")
+        self.tree.heading("folder", text="Folder Location")
+        self.tree.column("probability", width=95, anchor="center")
+        self.tree.column("file_name", width=190, anchor="w")
+        self.tree.column("matches", width=75, anchor="center")
+        self.tree.column("folder", width=260, anchor="w")
+        self.tree.pack(side="left", fill="both", expand=True)
+        tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        tree_scroll.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=tree_scroll.set)
+        self.tree.bind("<<TreeviewSelect>>", self.on_file_row_clicked)
+        right = tk.Frame(self.paned)
+        self.paned.add(right, minsize=440, stretch="always")
+        self.register_widget(right, "panel")
+        right_title = tk.Label(
+            right, text="File Location & Matched Information",
+            font=("TkDefaultFont", 10, "bold"), anchor="w"
+        )
+        right_title.pack(side="top", fill="x", padx=6, pady=(6, 4))
+        self.register_widget(right_title, "panel_lbl")
+        toolbar = tk.Frame(right)
+        toolbar.pack(side="top", fill="x", padx=6, pady=(0, 4))
+        self.register_widget(toolbar, "panel")
+        open_dir_btn = tk.Button(toolbar, text="Open Containing Folder", command=self.open_containing_folder)
+        open_dir_btn.pack(side="left")
+        self.register_widget(open_dir_btn, "btn")
+        copy_btn = tk.Button(toolbar, text="Copy Preview", command=self.copy_preview_text)
+        copy_btn.pack(side="left", padx=(8, 0))
+        self.register_widget(copy_btn, "btn")
+        text_frame = tk.Frame(right)
+        text_frame.pack(side="top", fill="both", expand=True, padx=6, pady=(0, 6))
+        self.register_widget(text_frame, "panel")
+        self.preview_box = tk.Text(
+            text_frame, wrap="word", state="disabled",
+            font=("TkFixedFont", 10), padx=8, pady=8
+        )
+        self.preview_box.pack(side="left", fill="both", expand=True)
+        text_scroll = ttk.Scrollbar(text_frame, orient="vertical", command=self.preview_box.yview)
+        text_scroll.pack(side="right", fill="y")
+        self.preview_box.configure(yscrollcommand=text_scroll.set)
+
+    def build_bottom_status_bar(self) -> None:
+        self.status_bar = tk.Label(
+            self.root, textvariable=self.status_message_var,
+            anchor="w", padx=12, pady=5, relief="sunken", bd=1
+        )
+        self.status_bar.pack(side="bottom", fill="x")
+        self.register_widget(self.status_bar, "status")
+
+    # ------------------------------------------------------------------
+    # STORAGE MODE SWITCHING & SCOPED BROWSER
+    # ------------------------------------------------------------------
+
+    def on_storage_mode_switched(self) -> None:
+        """
+        Switches between MEGA Cloud Drive Only and Local Drive Only:
+        Updates Target Folder automatically
+        Adjusts parallel scan setting (OFF for MEGA cloud, ON for local disk)
+        Updates the active badge color and label
+        """
+        is_mega = self.mega_mode_var.get()
+        if is_mega:
+            self.folder_var.set(MEGA_MOUNT_FOLDER)
+            self.parallel_scan_var.set(False)
+            self.status_message_var.set(
+                f"Switched to MEGA Cloud Drive Only ({MEGA_MOUNT_FOLDER}). Browsing & scanning restricted to MEGA."
+            )
+        else:
+            self.folder_var.set(LOCAL_DRIVE_ROOT_FOLDER)
+            self.parallel_scan_var.set(True)
+            self.status_message_var.set(
+                f"Switched to Local Drive Only ({LOCAL_DRIVE_ROOT_FOLDER}). MEGA mount hidden from browsing & scanning."
+            )
+        self.update_mode_badge()
+
+    def update_mode_badge(self) -> None:
+        theme = DARK_THEME if self.dark_mode_var.get() else LIGHT_THEME
+        if self.mega_mode_var.get():
+            self.mode_badge.config(text="ACTIVE: MEGA CLOUD ONLY", bg=theme["mega_badge"])
+        else:
+            self.mode_badge.config(text="ACTIVE: LOCAL DRIVE ONLY", bg=theme["local_badge"])
+
+    def browse_folder(self) -> None:
+        """Opens the scoped browser showing ONLY MEGA items in MEGA mode, or ONLY local items in Local mode."""
+        dialog = ScopedFolderBrowserDialog(
+            parent=self.root,
+            mega_mode=self.mega_mode_var.get(),
+            mega_path=Path(MEGA_MOUNT_FOLDER),
+            local_root=Path(LOCAL_DRIVE_ROOT_FOLDER),
+            initial_dir=self.folder_var.get().strip()
+        )
+        self.root.wait_window(dialog)
+        if dialog.selected_folder:
+            self.folder_var.set(dialog.selected_folder)
+            self.status_message_var.set(f"Target selected: {dialog.selected_folder}")
+
+    # ------------------------------------------------------------------
+    # THEME & DESKTOP LAUNCHER HELPERS
+    # ------------------------------------------------------------------
+
+    def register_widget(self, widget: tk.Widget, role: str) -> None:
+        self.themed_widgets.append((widget, role))
+
+    def show_error(self, title: str, error: Exception) -> None:
+        """Shows a friendly error dialog; full tracebacks only in debug mode."""
+        message = str(error)
+        if self.debug_mode_var.get():
+            message = f"{message}\n\nDebug details:\n{traceback.format_exc()}"
+        messagebox.showerror(title, message)
+
+    def apply_color_theme(self) -> None:
+        theme = DARK_THEME if self.dark_mode_var.get() else LIGHT_THEME
+        self.root.configure(bg=theme["bg"])
+        for widget, role in self.themed_widgets:
+            try:
+                if role == "bg":
+                    widget.configure(bg=theme["bg"])
+                elif role == "blue_box":
+                    widget.configure(bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"])
+                elif role == "blue_lbl":
+                    widget.configure(bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"])
+                elif role == "blue_chk":
+                    widget.configure(
+                        bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"],
+                        activebackground=theme["toggle_blue_bg"], activeforeground=theme["toggle_blue_fg"],
+                        selectcolor=theme["entry_bg"]
+                    )
+                elif role == "panel":
+                    widget.configure(bg=theme["panel"])
+                elif role == "lbl":
+                    widget.configure(bg=theme["bg"], fg=theme["text"])
+                elif role == "panel_lbl":
+                    widget.configure(bg=theme["panel"], fg=theme["text"])
+                elif role == "entry":
+                    widget.configure(
+                        bg=theme["entry_bg"], fg=theme["text"],
+                        insertbackground=theme["text"], relief="solid", bd=1
+                    )
+                elif role == "btn":
+                    widget.configure(bg=theme["btn_bg"], fg=theme["btn_fg"])
+                elif role == "scan_btn":
+                    widget.configure(bg=theme["scan_bg"], fg="white")
+                elif role == "pause_btn":
+                    widget.configure(bg=theme["pause_bg"], fg="white")
+                elif role == "stop_btn":
+                    widget.configure(bg=theme["stop_bg"], fg="white")
+                elif role == "status":
+                    widget.configure(bg=theme["status_bg"], fg=theme["text"])
+            except tk.TclError:
+                pass
+        self.update_mode_badge()
+        self.preview_box.configure(bg=theme["panel"], fg=theme["text"], insertbackground=theme["text"])
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Treeview",
+            background=theme["tree_bg"],
+            fieldbackground=theme["tree_bg"],
+            foreground=theme["text"],
+            rowheight=24
+        )
+        style.configure("Treeview.Heading", background=theme["btn_bg"], foreground=theme["btn_fg"])
+        style.map(
+            "Treeview",
+            background=[("selected", theme["tree_sel"])],
+            foreground=[("selected", theme["text"])]
+        )
+
+    def create_ubuntu_desktop_shortcut(self) -> None:
+        """Creates a trusted Ubuntu .desktop shortcut with Terminal=false."""
+        script_path = Path(__file__).resolve()
+        desktop_dir = Path.home() / "Desktop"
+        apps_dir = Path.home() / ".local" / "share" / "applications"
+        desktop_entry = (
+            "[Desktop Entry]\n"
+            "Version=1.0\n"
+            "Type=Application\n"
+            "Name=MEGA & Local Data Hunter\n"
+            "Comment=Scan MEGA storage or local drives for passwords, keys, usernames, and PII\n"
+            f'Exec=/usr/bin/env python3 "{script_path}"\n'
+            "Icon=system-search\n"
+            "Terminal=false\n"
+            "Categories=Utility;Security;\n"
+        )
+        if self.dry_run_var.get():
+            messagebox.showinfo(
+                "Dry Run",
+                "DRY RUN is ON: a desktop launcher would be created.\nNothing was written."
+            )
+            return
+        created = []
+        for target_dir in (desktop_dir, apps_dir):
+            if target_dir.exists():
+                shortcut = target_dir / "mega-sensitive-hunter.desktop"
+                try:
+                    if shortcut.exists():
+                        overwrite = messagebox.askyesno(
+                            "Shortcut Already Exists",
+                            f"A launcher already exists at {shortcut}.\nOverwrite it?"
+                        )
+                        if not overwrite:
+                            continue
+                    shortcut.write_text(desktop_entry, encoding="utf-8")
+                    os.chmod(shortcut, 0o755)
+                    if shutil.which("gio"):
+                        subprocess.run(
+                            ["gio", "set", str(shortcut), "metadata::trusted", "true"],
+                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                        )
+                    created.append(str(shortcut))
+                except OSError:
+                    pass
+        if created:
+            messagebox.showinfo(
+                "Desktop Shortcut Created",
+                "Launcher created at:\n" + "\n".join(created) +
+                "\n\nYou can now double-click 'MEGA & Local Data Hunter' on your Desktop "
+                "or open it from your Ubuntu Applications menu without opening a terminal."
+            )
+            self.status_message_var.set("Desktop shortcut created successfully.")
+        else:
+            messagebox.showerror("Shortcut Error", "Could not create .desktop launcher file.")
+
+    # ------------------------------------------------------------------
+    # PRESET MANAGEMENT
+    # ------------------------------------------------------------------
+
+    def save_keyword_preset(self) -> None:
+        keywords = parse_comma_separated_keywords(self.keywords_var.get())
+        if self.dry_run_var.get():
+            messagebox.showinfo(
+                "Dry Run",
+                f"DRY RUN is ON: keywords would be saved to {PRESET_SAVE_FILE}.\nNothing was written."
+            )
+            return
+        if PRESET_SAVE_FILE.exists():
+            overwrite = messagebox.askyesno(
+                "Preset Already Exists",
+                f"A saved preset already exists at {PRESET_SAVE_FILE}.\nOverwrite it?"
+            )
+            if not overwrite:
+                return
+        try:
+            PRESET_SAVE_FILE.write_text(json.dumps({"keywords": keywords}, indent=2), encoding="utf-8")
+            self.status_message_var.set(f"Saved {len(keywords)} keywords to {PRESET_SAVE_FILE}")
+        except OSError as error:
+            self.show_error("Save Error", error)
+
+    def load_keyword_preset(self) -> None:
+        if not PRESET_SAVE_FILE.exists():
+            messagebox.showinfo("No Saved Preset", f"No preset file found at {PRESET_SAVE_FILE}")
+            return
+        try:
+            data = json.loads(PRESET_SAVE_FILE.read_text(encoding="utf-8"))
+            keywords = data.get("keywords", [])
+            self.keywords_var.set(", ".join(keywords))
+            self.status_message_var.set(f"Loaded {len(keywords)} keywords from preset.")
+        except (OSError, ValueError) as error:
+            self.show_error("Load Error", error)
+
+    # ------------------------------------------------------------------
+    # SCANNING, PAUSING, RESUMING & STOPPING
+    # ------------------------------------------------------------------
+
+    def start_scan(self) -> None:
+        if self.scan_in_progress:
+            return
+        folder_str = self.folder_var.get().strip()
+        if not folder_str:
+            messagebox.showwarning("No Target Selected", "Please select a folder or file to scan first.")
+            return
+        root_path = Path(folder_str).expanduser()
+        mega_path = Path(MEGA_MOUNT_FOLDER).expanduser()
+        is_mega = self.mega_mode_var.get()
+        # Enforce storage mode boundaries before starting
+        if is_mega and not is_path_inside_folder(root_path, mega_path):
+            messagebox.showwarning(
+                "MEGA Mode Active",
+                f"Storage Scope is set to 'MEGA Cloud Drive Only'.\n"
+                f"Target path must be inside {MEGA_MOUNT_FOLDER}."
+            )
+            return
+        if not is_mega and is_path_inside_folder(root_path, mega_path):
+            messagebox.showwarning(
+                "Local Drive Mode Active",
+                f"Storage Scope is set to 'Local Drive Only'.\n"
+                f"Scanning {MEGA_MOUNT_FOLDER} is disabled in Local mode."
+            )
+            return
+        if not root_path.exists():
+            messagebox.showwarning(
+                "Path Not Found",
+                f"The path does not exist:\n{root_path}"
+            )
+            return
+        # Warn if MEGA folder appears unmounted/empty
+        if is_mega and root_path.is_dir():
+            try:
+                if not any(root_path.iterdir()):
+                    proceed = messagebox.askyesno(
+                        "MEGA Folder Appears Empty",
+                        f"The folder {root_path} is currently empty.\n"
+                        f"Your rclone mount might not be active yet.\n\nScan anyway?"
+                    )
+                    if not proceed:
+                        return
+            except OSError:
+                pass
+        self.stop_scan_event.clear()
+        self.pause_scan_event.set()
+        self.scan_in_progress = True
+        self.scan_is_paused = False
+        self.all_file_results.clear()
+        self.displayed_results.clear()
+        self.currently_selected_file = None
+        self.progress_percent_var.set(0.0)
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        self.clear_preview_box()
+        self.start_btn.config(state="disabled")
+        self.pause_btn.config(state="normal", text="Pause Scan")
+        self.stop_btn.config(state="normal")
+        self.status_message_var.set("Discovering files to scan...")
+        scan_config = {
+            "keywords": parse_comma_separated_keywords(self.keywords_var.get()),
+            "extensions": parse_extension_filter_box(self.extensions_var.get()),
+            "auto_detect": self.auto_detect_var.get(),
+            "ignore_case": self.ignore_case_var.get(),
+            "random_tokens": self.random_tokens_var.get(),
+            "parallel": self.parallel_scan_var.get(),
+            "skip_symlinks": self.skip_symlinks_var.get(),
+            "skip_excluded": self.skip_excluded_var.get(),
+            "exclude_mega_mount": not is_mega,
+            "mega_mount_path": mega_path,
+        }
+        coordinator = threading.Thread(
+            target=self.background_scan_coordinator,
+            args=(root_path, scan_config),
+            daemon=True
+        )
+        coordinator.start()
+        self.root.after(100, self.poll_ui_queue)
+
+    def toggle_pause_scan(self) -> None:
+        if not self.scan_in_progress:
+            return
+        if self.scan_is_paused:
+            self.scan_is_paused = False
+            self.pause_scan_event.set()
+            self.pause_btn.config(text="Pause Scan")
+            self.status_message_var.set("Resuming scan...")
+        else:
+            self.scan_is_paused = True
+            self.pause_scan_event.clear()
+            self.pause_btn.config(text="Resume Scan")
+            self.status_message_var.set("Scan PAUSED. Click 'Resume Scan' to continue or 'Stop Scan' to abort.")
+
+    def stop_scan(self) -> None:
+        if not self.scan_in_progress:
+            return
+        self.stop_scan_event.set()
+        self.pause_scan_event.set()
+        self.pause_btn.config(state="disabled")
+        self.stop_btn.config(state="disabled")
+        self.status_message_var.set("Stopping scan immediately...")
+
+    def background_scan_coordinator(self, root_path: Path, config: dict) -> None:
+        start_time = time.time()
+        candidate_files = gather_candidate_files(
+            root_path,
+            config["extensions"],
+            config["skip_symlinks"],
+            config["skip_excluded"],
+            config["exclude_mega_mount"],
+            config["mega_mount_path"],
+            self.stop_scan_event
+        )
+        total_files = len(candidate_files)
+        if total_files == 0 or self.stop_scan_event.is_set():
+            self.ui_queue.put(("finished", [], 0, time.time() - start_time, self.stop_scan_event.is_set()))
+            return
+        compiled_rules = compile_all_rules(config["ignore_case"])
+        work_queue: "queue.Queue[Path]" = queue.Queue()
+        for fpath in candidate_files:
+            work_queue.put(fpath)
+        results_lock = threading.Lock()
+        results: List[FileScanSummary] = []
+        scanned_counter = 0
+        matched_counter = 0
+
+        def worker_loop() -> None:
+            nonlocal scanned_counter, matched_counter
+            while not self.stop_scan_event.is_set():
+                while not self.pause_scan_event.is_set():
+                    if self.stop_scan_event.is_set():
+                        return
+                    time.sleep(0.05)
+                if self.stop_scan_event.is_set():
+                    return
+                try:
+                    next_file = work_queue.get_nowait()
+                except queue.Empty:
+                    return
+                summary = scan_single_file_safely(
+                    next_file,
+                    compiled_rules,
+                    config["keywords"],
+                    config["auto_detect"],
+                    config["ignore_case"],
+                    config["random_tokens"]
+                )
+                with results_lock:
+                    results.append(summary)
+                    scanned_counter += 1
+                    if summary.findings:
+                        matched_counter += 1
+                    cur_scanned = scanned_counter
+                    cur_matched = matched_counter
+                    snapshot = list(results) if (cur_scanned % 5 == 0 or cur_scanned == total_files) else None
+                if snapshot is not None:
+                    self.ui_queue.put(("progress", cur_scanned, total_files, cur_matched, snapshot))
+                work_queue.task_done()
+
+        worker_count = PARALLEL_WORKER_COUNT if config["parallel"] else 1
+        threads = [threading.Thread(target=worker_loop, daemon=True) for _ in range(worker_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        elapsed = time.time() - start_time
+        self.ui_queue.put(("finished", results, total_files, elapsed, self.stop_scan_event.is_set()))
+
+    def poll_ui_queue(self) -> None:
+        try:
+            while True:
+                msg = self.ui_queue.get_nowait()
+                kind = msg[0]
+                if kind == "progress":
+                    _, scanned, total, matched_files, partial_results = msg
+                    percent = (scanned / total) * 100.0 if total else 0.0
+                    self.progress_percent_var.set(percent)
+                    self.all_file_results = partial_results
+                    self.refresh_filtered_file_list(keep_selection=True)
+                    if not self.scan_is_paused:
+                        self.status_message_var.set(
+                            f"Scanning: {scanned} of {total} files checked ({percent:.2f}%) — "
+                            f"{matched_files} files with matches..."
+                        )
+                elif kind == "finished":
+                    _, final_results, total_files, elapsed, was_stopped = msg
+                    self.scan_in_progress = False
+                    self.scan_is_paused = False
+                    self.start_btn.config(state="normal")
+                    self.pause_btn.config(state="disabled", text="Pause Scan")
+                    self.stop_btn.config(state="disabled")
+                    self.all_file_results = final_results
+                    if not was_stopped:
+                        self.progress_percent_var.set(100.0)
+                    self.refresh_filtered_file_list(keep_selection=False)
+                    med_high = self.med_high_only_var.get()
+                    visible_files = len(self.displayed_results)
+                    visible_hits = sum(len(r.filtered_findings(med_high)) for r in self.displayed_results)
+                    prefix = "Scan STOPPED" if was_stopped else "Scan COMPLETE"
+                    self.status_message_var.set(
+                        f"{prefix}: Checked {len(final_results)} of {total_files} files in {elapsed:.1f}s — "
+                        f"Showing {visible_files} matching files ({visible_hits} findings)."
+                    )
+                return
+        except queue.Empty:
+            pass
+        if self.scan_in_progress:
+            self.root.after(100, self.poll_ui_queue)
+
+    # ------------------------------------------------------------------
+    # FILTERING, SELECTION & PREVIEW RENDERING
+    # ------------------------------------------------------------------
+
+    def on_live_probability_filter_toggle(self) -> None:
+        self.refresh_filtered_file_list(keep_selection=True)
+        self.render_selected_file_preview()
+
+    def refresh_filtered_file_list(self, keep_selection: bool = False) -> None:
+        selected_path = (
+            self.currently_selected_file.file_path
+            if (keep_selection and self.currently_selected_file)
+            else None
+        )
+        med_high_only = self.med_high_only_var.get()
+        filtered: List[FileScanSummary] = []
+        for summary in self.all_file_results:
+            if summary.filtered_findings(med_high_only):
+                filtered.append(summary)
+        filtered.sort(
+            key=lambda item: (
+                -PROBABILITY_RANK.get(item.highest_probability(med_high_only), 0),
+                -len(item.filtered_findings(med_high_only))
+            )
+        )
+        self.displayed_results = filtered
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        restored_iid = None
+        for idx, summary in enumerate(self.displayed_results):
+            path_obj = Path(summary.file_path)
+            prob = summary.highest_probability(med_high_only)
+            count = len(summary.filtered_findings(med_high_only))
+            iid = str(idx)
+            self.tree.insert("", "end", iid=iid, values=(prob, path_obj.name, count, str(path_obj.parent)))
+            if selected_path and summary.file_path == selected_path:
+                restored_iid = iid
+        if restored_iid is not None:
+            self.tree.selection_set(restored_iid)
+        elif self.displayed_results and not keep_selection:
+            self.tree.selection_set("0")
+            self.tree.focus("0")
+            self.on_file_row_clicked()
+        elif not self.displayed_results:
+            self.currently_selected_file = None
+            self.clear_preview_box()
+
+    def on_file_row_clicked(self, _event=None) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        try:
+            idx = int(sel[0])
+        except ValueError:
+            return
+        if 0 <= idx < len(self.displayed_results):
+            self.currently_selected_file = self.displayed_results[idx]
+            self.render_selected_file_preview()
+
+    def on_live_redact_toggle(self) -> None:
+        self.render_selected_file_preview()
+        state = "ON (Protected)" if self.redact_on_var.get() else "OFF (Showing raw text)"
+        self.status_message_var.set(f"Redaction switched {state}.")
+
+    def format_file_report_text(self, summary: FileScanSummary, redact_on: bool) -> str:
+        path_obj = Path(summary.file_path)
+        med_high_only = self.med_high_only_var.get()
+        findings_to_show = summary.filtered_findings(med_high_only)
+        lines = [
+            f"FILE NAME   : {path_obj.name}",
+            f"FULL PATH   : {summary.file_path}",
+            f"PROBABILITY : {summary.highest_probability(med_high_only)} (Highest Match Severity)",
+            f"REDACTION   : {'ON (Protected)' if redact_on else 'OFF (Raw Text)'}",
+            f"MATCHES     : {len(findings_to_show)}",
+            "=" * 78,
+            ""
+        ]
+        by_line: Dict[int, List[MatchFinding]] = {}
+        for finding in findings_to_show:
+            by_line.setdefault(finding.line_number, []).append(finding)
+        for line_num in sorted(by_line):
+            line_hits = by_line[line_num]
+            raw_line = line_hits[0].full_line_text
+            display_line = redact_line_safely(raw_line, line_hits, redact_on)
+            if len(display_line) > MAX_PREVIEW_LINE_CHARACTERS:
+                display_line = display_line[:MAX_PREVIEW_LINE_CHARACTERS] + " ..."
+            reasons = ", ".join(f"[{hit.probability}] {hit.rule_name}" for hit in line_hits)
+            lines.append(f"Line {line_num} — {reasons}")
+            lines.append(f"    {display_line}")
+            lines.append("-" * 78)
+        return "\n".join(lines)
+
+    def render_selected_file_preview(self) -> None:
+        if self.currently_selected_file is None:
+            return
+        report_str = self.format_file_report_text(self.currently_selected_file, self.redact_on_var.get())
+        self.preview_box.configure(state="normal")
+        self.preview_box.delete("1.0", "end")
+        self.preview_box.insert("1.0", report_str)
+        self.preview_box.configure(state="disabled")
+
+    def clear_preview_box(self) -> None:
+        self.preview_box.configure(state="normal")
+        self.preview_box.delete("1.0", "end")
+        self.preview_box.configure(state="disabled")
+
+    # ------------------------------------------------------------------
+    # TOOLBAR & EXPORT ACTIONS
+    # ------------------------------------------------------------------
+
+    def open_containing_folder(self) -> None:
+        if self.currently_selected_file is None:
+            messagebox.showinfo("No File Selected", "Click a file in the left list first.")
+            return
+        folder = str(Path(self.currently_selected_file.file_path).parent)
+        try:
+            subprocess.Popen(["xdg-open", folder])
+            self.status_message_var.set(f"Opened folder: {folder}")
+        except OSError as error:
+            self.show_error("Error Opening Folder", error)
+
+    def copy_preview_text(self) -> None:
+        content = self.preview_box.get("1.0", "end-1c").strip()
+        if not content:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self.root.update()
+        self.status_message_var.set("Preview copied to clipboard.")
+
+    def export_report_to_file(self) -> None:
+        if not self.displayed_results:
+            messagebox.showinfo("Nothing to Export", "Run a scan with matching results first.")
+            return
+        redact_on = self.redact_on_var.get()
+        mode_tag = "mega" if self.mega_mode_var.get() else "local"
+        default_name = f"hunter_{mode_tag}{'redacted' if redact_on else 'unredacted'}{datetime.now():%Y%m%d_%H%M%S}.txt"
+        if self.dry_run_var.get():
+            messagebox.showinfo(
+                "Dry Run",
+                f"DRY RUN is ON: a report would be exported as {default_name}.\nNothing was written."
+            )
+            return
+        save_path = filedialog.asksaveasfilename(
+            title="Export Scan Report",
+            defaultextension=".txt",
+            initialfile=default_name,
+            filetypes=[("Text Files", ".txt"), ("All Files", ".*")]
+        )
+        if not save_path:
+            return
+        if Path(save_path).exists():
+            overwrite = messagebox.askyesno(
+                "File Already Exists",
+                f"The file {save_path} already exists.\nOverwrite it?"
+            )
+            if not overwrite:
+                return
+        output = [
+            "MEGA & LOCAL SENSITIVE DATA HUNTER — SCAN REPORT",
+            f"Generated : {datetime.now():%Y-%m-%d %H:%M:%S}",
+            f"Scope     : {'MEGA Cloud Drive Only' if self.mega_mode_var.get() else 'Local Drive Only'}",
+            f"Target    : {self.folder_var.get()}",
+            f"Redaction : {'ON' if redact_on else 'OFF'}",
+            ""
+        ]
+        for summary in self.displayed_results:
+            output.append("=" * 80)
+            output.append(self.format_file_report_text(summary, redact_on))
+        try:
+            Path(save_path).write_text("\n".join(output), encoding="utf-8")
+            self.status_message_var.set(f"Report exported to: {save_path}")
+            messagebox.showinfo("Export Complete", f"Report saved successfully to:\n{save_path}")
+        except OSError as error:
+            self.show_error("Export Error", error)
+
+    def handle_window_close(self) -> None:
+        self.stop_scan_event.set()
+        self.pause_scan_event.set()
+        self.scan_in_progress = False
+        self.root.destroy()
+
+
+# ==================================================================
+# APPLICATION ENTRY POINT
+# ==================================================================
+
+
+def main() -> int:
+    initial_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        root = tk.Tk()
+        MegaSensitiveHunterApp(root, initial_dir)
+        root.mainloop()
+    except KeyboardInterrupt:
+        print("\nGoodbye! No files were changed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
