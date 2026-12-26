@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 
-MEGA & LOCAL SENSITIVE DATA HUNTER (mega_sensitive_hunter.py)
+MEGA & LOCAL SENSITIVE DATA HUNTER v3 (mega_sensitive_hunter_v3.py)
 
 What this program does (in plain language):
 This script helps you find passwords, API keys, and personal information
@@ -26,7 +26,7 @@ Matches are color-highlighted in the preview: red = Critical, orange = High, yel
 
 Quick start (about 30 seconds):
     1. Install Python 3 and Tkinter (setup steps below).
-    2. Run: python3 mega_sensitive_hunter_v2.py
+    2. Run: python3 mega_sensitive_hunter_v3.py
     3. Click "Browse Folder/File..." to choose a folder, then "Start Scan".
     You will see: settings and toggles at the top, a list of files with
     matches on the left, and a preview on the right. Sensitive values are
@@ -38,8 +38,8 @@ defaults are safe, so you can simply run it.
 
 One-time setup on Ubuntu:
     sudo apt update && sudo apt install -y python3-tk
-    chmod +x /home/developer/Documents/mega_sensitive_hunter.py
-    /home/developer/Documents/mega_sensitive_hunter.py
+    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3.py
+    /home/developer/Documents/mega_sensitive_hunter_v3.py
 
 """
 
@@ -1072,7 +1072,7 @@ class MegaSensitiveHunterApp:
 
     def __init__(self, root: tk.Tk, startup_folder: str) -> None:
         self.root = root
-        self.root.title("MEGA & Local Sensitive Data Hunter — Ubuntu Scanner")
+        self.root.title("MEGA & Local Sensitive Data Hunter v3 — Ubuntu Scanner")
         self.root.geometry("1340x910")
         self.root.minsize(1060, 720)
         # Threading & scan state
@@ -1526,7 +1526,7 @@ class MegaSensitiveHunterApp:
             "[Desktop Entry]\n"
             "Version=1.0\n"
             "Type=Application\n"
-            "Name=MEGA & Local Data Hunter\n"
+            "Name=MEGA & Local Data Hunter v3\n"
             "Comment=Scan MEGA storage or local drives for passwords, keys, usernames, and PII\n"
             f'Exec=/usr/bin/env python3 "{script_path}"\n'
             "Icon=system-search\n"
@@ -1565,7 +1565,7 @@ class MegaSensitiveHunterApp:
             messagebox.showinfo(
                 "Desktop Shortcut Created",
                 "Launcher created at:\n" + "\n".join(created) +
-                "\n\nYou can now double-click 'MEGA & Local Data Hunter' on your Desktop "
+                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3' on your Desktop "
                 "or open it from your Ubuntu Applications menu without opening a terminal."
             )
             self.status_message_var.set("Desktop shortcut created successfully.")
