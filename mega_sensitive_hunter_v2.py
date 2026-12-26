@@ -225,7 +225,18 @@ DETECTION_RULES = [
     {
         "id": "AWS Secret Access Key",
         "probability": "CRITICAL",
-        "pattern": r"[A-Za-z0-9_]aws[A-Za-z0-9_](?:secret|access)[A-Za-z0-9_]\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?",
+        "pattern": r"\baws(?:_?secret)?(?:_?access)?_?key\b\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?",
+        "group": 1
+    },
+    {
+        "id": "Amazon Bedrock API Key (Long-lived)",
+        "probability": "CRITICAL",
+        "pattern": r"\bABSK[A-Za-z0-9+/]{109,}=*(?![A-Za-z0-9+/=])"
+    },
+    {
+        "id": "Microsoft Azure Storage Account Key",
+        "probability": "CRITICAL",
+        "pattern": r"\bAccountKey=([A-Za-z0-9+/]{60,}={0,2})",
         "group": 1
     },
     {
@@ -253,12 +264,22 @@ DETECTION_RULES = [
     {
         "id": "AWS Access Key ID",
         "probability": "HIGH",
-        "pattern": r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b"
+        "pattern": r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b"
     },
     {
         "id": "Google API Key",
         "probability": "HIGH",
         "pattern": r"\bAIza[0-9A-Za-z_-]{35}\b"
+    },
+    {
+        "id": "NVIDIA NGC API Key",
+        "probability": "HIGH",
+        "pattern": r"\bnvapi-[A-Za-z0-9_-]{16,}\b"
+    },
+    {
+        "id": "Amazon Bedrock API Key (Short-lived)",
+        "probability": "HIGH",
+        "pattern": r"\bbedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29t[A-Za-z0-9_-]*={0,2}(?![A-Za-z0-9_+/=-])"
     },
     {
         "id": "JWT Token",
@@ -329,6 +350,10 @@ DETECTION_RULES = [
     }
 ]
 RANDOM_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+ALLOWED_EXACT_VALUES = {
+    "AKIAIOSFODNN7EXAMPLE",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+}
 
 # Color palettes (with distinct Blue highlights for all toggle switches)
 
@@ -723,6 +748,7 @@ def scan_text_content(
                 global_start=g_start,
                 global_end=g_end
             ))
+    findings = [finding for finding in findings if finding.raw_secret not in ALLOWED_EXACT_VALUES]
     findings.sort(key=lambda finding: (finding.line_number, finding.line_start_col, -PROBABILITY_RANK.get(finding.probability, 0)))
     return findings
 
