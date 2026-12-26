@@ -699,7 +699,7 @@ def scan_text_content(
                 global_start=g_start,
                 global_end=g_end
             ))
-    findings.sort(key=lambda f: (f.line_number, f.line_start_col, -PROBABILITY_RANK.get(f.probability, 0)))
+    findings.sort(key=lambda finding: (finding.line_number, finding.line_start_col, -PROBABILITY_RANK.get(finding.probability, 0)))
     return findings
 
 
@@ -894,7 +894,7 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
             self.listbox.insert("end", f"(Folder not found: {self.current_path})")
             return
         try:
-            entries = sorted(self.current_path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            entries = sorted(self.current_path.iterdir(), key=lambda entry: (not entry.is_dir(), entry.name.lower()))
         except OSError as error:
             self.listbox.insert("end", f"(Cannot read folder: {error})")
             return
@@ -1098,95 +1098,55 @@ class MegaSensitiveHunterApp:
         )
         self.toggles_box.pack(side="top", fill="x", padx=12, pady=(6, 4))
         self.register_widget(self.toggles_box, "blue_box")
-        row_a = tk.Frame(self.toggles_box)
-        row_a.pack(side="top", fill="x")
-        self.register_widget(row_a, "blue_box")
-        toggle_1 = tk.Checkbutton(
-            row_a, text="1. Redact Sensitive Values (ON/OFF)",
-            variable=self.redact_on_var, command=self.on_live_redact_toggle,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_1.pack(side="left", padx=(0, 16))
-        self.register_widget(toggle_1, "blue_chk")
-        toggle_2 = tk.Checkbutton(
-            row_a, text="2. Show Medium & High+ Probability Only",
-            variable=self.med_high_only_var, command=self.on_live_probability_filter_toggle,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_2.pack(side="left", padx=(0, 16))
-        self.register_widget(toggle_2, "blue_chk")
-        toggle_3 = tk.Checkbutton(
-            row_a, text="3. Dark Mode Theme",
-            variable=self.dark_mode_var, command=self.apply_color_theme,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_3.pack(side="left")
-        self.register_widget(toggle_3, "blue_chk")
-        row_b = tk.Frame(self.toggles_box)
-        row_b.pack(side="top", fill="x", pady=(4, 0))
-        self.register_widget(row_b, "blue_box")
-        toggle_4 = tk.Checkbutton(
-            row_b, text="4. Auto-Detect Secrets, Usernames & PII",
-            variable=self.auto_detect_var,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_4.pack(side="left", padx=(0, 14))
-        self.register_widget(toggle_4, "blue_chk")
-        toggle_5 = tk.Checkbutton(
-            row_b, text="5. Ignore Upper/Lower Case",
-            variable=self.ignore_case_var,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_5.pack(side="left", padx=(0, 14))
-        self.register_widget(toggle_5, "blue_chk")
-        toggle_6 = tk.Checkbutton(
-            row_b, text="6. Detect Random Tokens (Entropy)",
-            variable=self.random_tokens_var,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_6.pack(side="left")
-        self.register_widget(toggle_6, "blue_chk")
-        row_c = tk.Frame(self.toggles_box)
-        row_c.pack(side="top", fill="x", pady=(4, 0))
-        self.register_widget(row_c, "blue_box")
-        toggle_7 = tk.Checkbutton(
-            row_c, text="7. Fast Parallel Scan (Auto-OFF for MEGA, Auto-ON for Local)",
-            variable=self.parallel_scan_var,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_7.pack(side="left", padx=(0, 14))
-        self.register_widget(toggle_7, "blue_chk")
-        toggle_8 = tk.Checkbutton(
-            row_c, text="8. Skip Symbolic Links (Loop Protection)",
-            variable=self.skip_symlinks_var,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_8.pack(side="left", padx=(0, 14))
-        self.register_widget(toggle_8, "blue_chk")
-        toggle_9 = tk.Checkbutton(
-            row_c, text="9. Skip System/Build Folders (.git, node_modules)",
-            variable=self.skip_excluded_var,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        toggle_9.pack(side="left")
-        self.register_widget(toggle_9, "blue_chk")
-        row_d = tk.Frame(self.toggles_box)
-        row_d.pack(side="top", fill="x", pady=(4, 0))
-        self.register_widget(row_d, "blue_box")
-        dry_run_check = tk.Checkbutton(
-            row_d, text="10. Dry Run (preview only - save nothing)",
-            variable=self.dry_run_var,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        dry_run_check.pack(side="left", padx=(0, 14))
-        self.register_widget(dry_run_check, "blue_chk")
-        debug_check = tk.Checkbutton(
-            row_d, text="11. Debug Mode (show technical error details)",
-            variable=self.debug_mode_var,
-            font=("TkDefaultFont", 9, "bold")
-        )
-        debug_check.pack(side="left")
-        self.register_widget(debug_check, "blue_chk")
+        self.build_toggle_row_a()
+        self.build_toggle_row_b()
+        self.build_toggle_row_c()
+        self.build_toggle_row_d()
+
+    def make_toggle_row(self, pady=None) -> tk.Frame:
+        """Creates one row of toggle switches inside the blue toggles panel."""
+        row = tk.Frame(self.toggles_box)
+        if pady:
+            row.pack(side="top", fill="x", pady=pady)
+        else:
+            row.pack(side="top", fill="x")
+        self.register_widget(row, "blue_box")
+        return row
+
+    def make_toggle(self, row: tk.Frame, text: str, variable: tk.BooleanVar, command=None, padx=None) -> None:
+        """Creates one blue checkbutton and registers it for theming."""
+        options = {"text": text, "variable": variable, "font": ("TkDefaultFont", 9, "bold")}
+        if command is not None:
+            options["command"] = command
+        toggle = tk.Checkbutton(row, **options)
+        if padx:
+            toggle.pack(side="left", padx=padx)
+        else:
+            toggle.pack(side="left")
+        self.register_widget(toggle, "blue_chk")
+
+    def build_toggle_row_a(self) -> None:
+        row = self.make_toggle_row()
+        self.make_toggle(row, "1. Redact Sensitive Values (ON/OFF)", self.redact_on_var, self.on_live_redact_toggle, (0, 16))
+        self.make_toggle(row, "2. Show Medium & High+ Probability Only", self.med_high_only_var, self.on_live_probability_filter_toggle, (0, 16))
+        self.make_toggle(row, "3. Dark Mode Theme", self.dark_mode_var, self.apply_color_theme)
+
+    def build_toggle_row_b(self) -> None:
+        row = self.make_toggle_row((4, 0))
+        self.make_toggle(row, "4. Auto-Detect Secrets, Usernames & PII", self.auto_detect_var, padx=(0, 14))
+        self.make_toggle(row, "5. Ignore Upper/Lower Case", self.ignore_case_var, padx=(0, 14))
+        self.make_toggle(row, "6. Detect Random Tokens (Entropy)", self.random_tokens_var)
+
+    def build_toggle_row_c(self) -> None:
+        row = self.make_toggle_row((4, 0))
+        self.make_toggle(row, "7. Fast Parallel Scan (Auto-OFF for MEGA, Auto-ON for Local)", self.parallel_scan_var, padx=(0, 14))
+        self.make_toggle(row, "8. Skip Symbolic Links (Loop Protection)", self.skip_symlinks_var, padx=(0, 14))
+        self.make_toggle(row, "9. Skip System/Build Folders (.git, node_modules)", self.skip_excluded_var)
+
+    def build_toggle_row_d(self) -> None:
+        row = self.make_toggle_row((4, 0))
+        self.make_toggle(row, "10. Dry Run (preview only - save nothing)", self.dry_run_var, padx=(0, 14))
+        self.make_toggle(row, "11. Debug Mode (show technical error details)", self.debug_mode_var)
 
     def build_progress_and_action_bar(self) -> None:
         bar = tk.Frame(self.root, padx=12, pady=6)
@@ -1230,6 +1190,10 @@ class MegaSensitiveHunterApp:
         self.paned = tk.PanedWindow(container, orient="horizontal", sashwidth=6, sashrelief="raised")
         self.paned.pack(fill="both", expand=True)
         self.register_widget(self.paned, "bg")
+        self.build_matching_files_pane()
+        self.build_preview_pane()
+
+    def build_matching_files_pane(self) -> None:
         left = tk.Frame(self.paned)
         self.paned.add(left, minsize=420, stretch="always")
         self.register_widget(left, "panel")
@@ -1257,6 +1221,8 @@ class MegaSensitiveHunterApp:
         tree_scroll.pack(side="right", fill="y")
         self.tree.configure(yscrollcommand=tree_scroll.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_file_row_clicked)
+
+    def build_preview_pane(self) -> None:
         right = tk.Frame(self.paned)
         self.paned.add(right, minsize=440, stretch="always")
         self.register_widget(right, "panel")
@@ -1715,7 +1681,7 @@ class MegaSensitiveHunterApp:
                     self.refresh_filtered_file_list(keep_selection=False)
                     med_high = self.med_high_only_var.get()
                     visible_files = len(self.displayed_results)
-                    visible_hits = sum(len(r.filtered_findings(med_high)) for r in self.displayed_results)
+                    visible_hits = sum(len(result.filtered_findings(med_high)) for result in self.displayed_results)
                     prefix = "Scan STOPPED" if was_stopped else "Scan COMPLETE"
                     self.status_message_var.set(
                         f"{prefix}: Checked {len(final_results)} of {total_files} files in {elapsed:.1f}s — "
