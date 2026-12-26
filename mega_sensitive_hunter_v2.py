@@ -1691,7 +1691,6 @@ class MegaSensitiveHunterApp:
                         f"{prefix}: Checked {len(final_results)} of {total_files} files in {elapsed:.1f}s — "
                         f"Showing {visible_files} matching files ({visible_hits} findings)."
                     )
-                return
         except queue.Empty:
             pass
         if self.scan_in_progress:
