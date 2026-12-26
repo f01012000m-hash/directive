@@ -22,6 +22,7 @@ Highlights every True/False (Yes/No) toggle in BLUE inside the UI and in
 Detects prefixed & standard passwords, secrets, API keys, tokens,
        usernames, emails, phone numbers, SSNs, and Luhn-validated credit cards.
 Supports live Pause, Resume, Stop, and non-destructive Redaction.
+Matches are color-highlighted in the preview: red = Critical, orange = High, yellow = Medium.
 
 Quick start (about 30 seconds):
     1. Install Python 3 and Tkinter (setup steps below).
@@ -522,15 +523,20 @@ def compile_all_rules(ignore_case: bool) -> List[dict]:
 # ==================================================================
 
 
-def redact_line_safely(line_text: str, line_findings: Sequence[MatchFinding], redact_on: bool) -> str:
-    """
-    Replaces every matched span on a line with '[REDACTED ...]'.
-    Merges overlapping spans first so adjacent or nested matches never leak text.
-    """
-    if not redact_on or not line_findings:
-        return line_text
+def redact_line_with_spans(
+    line_text: str, line_findings: Sequence[MatchFinding], redact_on: bool
+) -> Tuple[str, List[Tuple[int, int, str]]]:
+    """Returns the display line and (start, end, probability) highlight spans."""
     line_len = len(line_text)
-    intervals: List[Tuple[int, int, str]] = []
+    if not redact_on or not line_findings:
+        spans = []
+        for finding in line_findings:
+            start = max(0, min(finding.line_start_col, line_len))
+            end = max(start, min(finding.line_end_col, line_len))
+            if end > start:
+                spans.append((start, end, finding.probability))
+        return line_text, spans
+    intervals: List[Tuple[int, int, str, str]] = []
     for finding in line_findings:
         start = max(0, min(finding.line_start_col, line_len))
         end = max(start, min(finding.line_end_col, line_len))
@@ -543,26 +549,39 @@ def redact_line_safely(line_text: str, line_findings: Sequence[MatchFinding], re
                 label = "[REDACTED KEYWORD]"
             else:
                 label = "[REDACTED SECRET]"
-            intervals.append((start, end, label))
+            intervals.append((start, end, label, finding.probability))
     if not intervals:
-        return line_text
+        return line_text, []
     intervals.sort(key=lambda item: (item[0], -item[1]))
-    merged: List[Tuple[int, int, str]] = [intervals[0]]
-    for cur_start, cur_end, cur_label in intervals[1:]:
-        prev_start, prev_end, prev_label = merged[-1]
+    merged: List[Tuple[int, int, str, str]] = [intervals[0]]
+    for cur_start, cur_end, cur_label, cur_prob in intervals[1:]:
+        prev_start, prev_end, prev_label, prev_prob = merged[-1]
         if cur_start <= prev_end:
             combined_label = prev_label if prev_label == cur_label else "[REDACTED SENSITIVE]"
-            merged[-1] = (prev_start, max(prev_end, cur_end), combined_label)
+            if PROBABILITY_RANK.get(cur_prob, 0) > PROBABILITY_RANK.get(prev_prob, 0):
+                prev_prob = cur_prob
+            merged[-1] = (prev_start, max(prev_end, cur_end), combined_label, prev_prob)
         else:
-            merged.append((cur_start, cur_end, cur_label))
+            merged.append((cur_start, cur_end, cur_label, cur_prob))
     parts: List[str] = []
+    spans: List[Tuple[int, int, str]] = []
     cursor = 0
-    for start, end, label in merged:
+    display_len = 0
+    for start, end, label, probability in merged:
         parts.append(line_text[cursor:start])
+        display_len += start - cursor
         parts.append(label)
+        spans.append((display_len, display_len + len(label), probability))
+        display_len += len(label)
         cursor = end
     parts.append(line_text[cursor:])
-    return "".join(parts)
+    return "".join(parts), spans
+
+
+def redact_line_safely(line_text: str, line_findings: Sequence[MatchFinding], redact_on: bool) -> str:
+    """Replaces every matched span on a line with '[REDACTED ...]'."""
+    display_text, _ = redact_line_with_spans(line_text, line_findings, redact_on)
+    return display_text
 
 
 # ==================================================================
@@ -620,15 +639,21 @@ def scan_text_content(
                 ))
                 covered_spans.append((g_start, g_end))
 
-    # 2. Custom keywords (including prefixed identifiers like MY_DB_PASSWORD)
+    # 2. Custom keywords: whole word only, followed by = or : and a value.
+    # Substrings inside longer words (secretary, tokens, guid) and prose don't match.
     kw_flags = re.IGNORECASE if ignore_case else 0
     for keyword in custom_keywords:
         if not keyword:
             continue
-        kw_pattern = re.compile(r"[A-Za-z0-9_]*" + re.escape(keyword), kw_flags)
+        kw_pattern = re.compile(
+            r"\b" + re.escape(keyword) + r"\b\s[:=]\s*['\"]?([^\s'\",;#]{2,})['\"]?",
+            kw_flags
+        )
         for match in kw_pattern.finditer(full_text):
-            g_start, g_end = match.span()
-            matched_val = match.group(0)
+            g_start, g_end = match.span(1)
+            if any(g_start < end and start < g_end for start, end in covered_spans):
+                continue
+            matched_val = match.group(1)
             line_num, col_start = index_to_line_and_column(line_starts, g_start)
             line_str = extract_single_line(full_text, line_starts, line_num)
             col_end = min(col_start + len(matched_val), len(line_str))
@@ -1254,13 +1279,18 @@ class MegaSensitiveHunterApp:
         text_frame.pack(side="top", fill="both", expand=True, padx=6, pady=(0, 6))
         self.register_widget(text_frame, "panel")
         self.preview_box = tk.Text(
-            text_frame, wrap="word", state="disabled",
+            text_frame, wrap="none", state="disabled",
             font=("TkFixedFont", 10), padx=8, pady=8
         )
         self.preview_box.pack(side="left", fill="both", expand=True)
         text_scroll = ttk.Scrollbar(text_frame, orient="vertical", command=self.preview_box.yview)
         text_scroll.pack(side="right", fill="y")
-        self.preview_box.configure(yscrollcommand=text_scroll.set)
+        horizontal_scroll = ttk.Scrollbar(text_frame, orient="horizontal", command=self.preview_box.xview)
+        horizontal_scroll.pack(side="bottom", fill="x")
+        self.preview_box.configure(
+            yscrollcommand=text_scroll.set,
+            xscrollcommand=horizontal_scroll.set
+        )
 
     def build_bottom_status_bar(self) -> None:
         self.status_bar = tk.Label(
@@ -1760,7 +1790,12 @@ class MegaSensitiveHunterApp:
         state = "ON (Protected)" if self.redact_on_var.get() else "OFF (Showing raw text)"
         self.status_message_var.set(f"Redaction switched {state}.")
 
-    def format_file_report_text(self, summary: FileScanSummary, redact_on: bool) -> str:
+    def format_file_report_text(
+        self,
+        summary: FileScanSummary,
+        redact_on: bool,
+        highlights: Optional[List[Tuple[int, int, str]]] = None
+    ) -> str:
         path_obj = Path(summary.file_path)
         med_high_only = self.med_high_only_var.get()
         findings_to_show = summary.filtered_findings(med_high_only)
@@ -1776,26 +1811,66 @@ class MegaSensitiveHunterApp:
         by_line: Dict[int, List[MatchFinding]] = {}
         for finding in findings_to_show:
             by_line.setdefault(finding.line_number, []).append(finding)
+        display_spans: List[Tuple[int, List[Tuple[int, int, str]]]] = []
         for line_num in sorted(by_line):
             line_hits = by_line[line_num]
             raw_line = line_hits[0].full_line_text
-            display_line = redact_line_safely(raw_line, line_hits, redact_on)
+            display_line, spans = redact_line_with_spans(raw_line, line_hits, redact_on)
             if len(display_line) > MAX_PREVIEW_LINE_CHARACTERS:
                 display_line = display_line[:MAX_PREVIEW_LINE_CHARACTERS] + " ..."
+                spans = [
+                    (start, min(end, len(display_line)), prob)
+                    for start, end, prob in spans if start < len(display_line)
+                ]
             reasons = ", ".join(f"[{hit.probability}] {hit.rule_name}" for hit in line_hits)
+            display_index = len(lines) + 1
             lines.append(f"Line {line_num} — {reasons}")
             lines.append(f"    {display_line}")
+            if spans:
+                display_spans.append((display_index, spans))
             lines.append("-" * 78)
-        return "\n".join(lines)
+        full_text = "\n".join(lines)
+        if highlights is not None and display_spans:
+            offsets = []
+            position = 0
+            for line in lines:
+                offsets.append(position)
+                position += len(line) + 1
+            for line_index, spans in display_spans:
+                base = offsets[line_index] + 4
+                for start, end, probability in spans:
+                    highlights.append((base + start, base + end, probability))
+        return full_text
 
     def render_selected_file_preview(self) -> None:
         if self.currently_selected_file is None:
             return
-        report_str = self.format_file_report_text(self.currently_selected_file, self.redact_on_var.get())
+        highlights: List[Tuple[int, int, str]] = []
+        report_str = self.format_file_report_text(
+            self.currently_selected_file, self.redact_on_var.get(), highlights
+        )
         self.preview_box.configure(state="normal")
         self.preview_box.delete("1.0", "end")
         self.preview_box.insert("1.0", report_str)
+        self.apply_preview_highlights(highlights)
         self.preview_box.configure(state="disabled")
+
+    def apply_preview_highlights(self, highlights: List[Tuple[int, int, str]]) -> None:
+        """Colors matched spans: red=Critical, orange=High, yellow=Medium."""
+        colors = {
+            "CRITICAL": ("#e53935", "white"),
+            "HIGH": ("#fb8c00", "#212121"),
+            "MEDIUM": ("#fdd835", "#212121"),
+        }
+        for probability in colors:
+            self.preview_box.tag_remove(f"finding_{probability}", "1.0", "end")
+        for start, end, probability in highlights:
+            if probability not in colors:
+                continue
+            background, foreground = colors[probability]
+            tag = f"finding_{probability}"
+            self.preview_box.tag_configure(tag, background=background, foreground=foreground)
+            self.preview_box.tag_add(tag, f"1.0+{start}c", f"1.0+{end}c")
 
     def clear_preview_box(self) -> None:
         self.preview_box.configure(state="normal")
