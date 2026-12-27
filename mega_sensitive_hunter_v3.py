@@ -161,7 +161,7 @@ START_WITH_SKIP_EXCLUDED_FOLDERS = True
 # TOGGLE 9 - Start the desktop window in Dark Mode?
 # True  = Yes / ON  (Dark background theme)
 # False = No  / OFF (Bright Light background theme)
-START_WITH_DARK_MODE_ON = False
+START_WITH_DARK_MODE_ON = True
 
 # TOGGLE 10 - Preview actions without saving anything (exports, presets, shortcuts)?
 # True  = Yes / ON  (Dry run: shows what WOULD happen, writes nothing)
@@ -373,7 +373,20 @@ ALLOWED_EXACT_VALUES = {
     "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 }
 
-# Color palettes (with distinct Blue highlights for all toggle switches)
+DESIGN_TOKENS = {
+    "spacing_xs": 2,
+    "spacing_sm": 4,
+    "spacing_md": 8,
+    "spacing_lg": 12,
+    "font_body": ("TkDefaultFont", 9),
+    "font_bold": ("TkDefaultFont", 9, "bold"),
+    "font_title": ("TkDefaultFont", 10, "bold"),
+    "font_mono": ("TkFixedFont", 10),
+    "tree_row_height": 26,
+    "focus_width": 2,
+}
+
+# Color palettes and shared design tokens
 
 LIGHT_THEME = {
     "bg": "#f3f4f6",
@@ -391,25 +404,33 @@ LIGHT_THEME = {
     "local_badge": "#1d4ed8",
     "tree_bg": "#ffffff",
     "tree_sel": "#dbeafe",
-    "status_bg": "#e5e7eb"
+    "status_bg": "#e5e7eb",
+    "accent": "#b91c1c",
+    "accent_light": "#7f1d1d",
+    "info": "#1d4ed8",
+    "metal": "#9ca3af"
 }
 DARK_THEME = {
-    "bg": "#18181b",
-    "panel": "#27272a",
-    "text": "#f4f4f5",
-    "entry_bg": "#3f3f46",
-    "btn_bg": "#3f3f46",
-    "btn_fg": "#f4f4f5",
-    "scan_bg": "#16a34a",
-    "pause_bg": "#d97706",
-    "stop_bg": "#dc2626",
-    "toggle_blue_fg": "#38bdf8",
-    "toggle_blue_bg": "#0c4a6e",
-    "mega_badge": "#0284c7",
-    "local_badge": "#2563eb",
-    "tree_bg": "#27272a",
-    "tree_sel": "#1e3a8a",
-    "status_bg": "#27272a"
+    "bg": "#050505",
+    "panel": "#111111",
+    "text": "#f5f5f5",
+    "entry_bg": "#1c1c1c",
+    "btn_bg": "#2a0a0a",
+    "btn_fg": "#f5f5f5",
+    "scan_bg": "#8b0000",
+    "pause_bg": "#b45309",
+    "stop_bg": "#7f1d1d",
+    "toggle_blue_fg": "#f87171",
+    "toggle_blue_bg": "#1f0909",
+    "mega_badge": "#7f1d1d",
+    "local_badge": "#991b1b",
+    "tree_bg": "#0d0d0d",
+    "tree_sel": "#4c0519",
+    "status_bg": "#111111",
+    "accent": "#b91c1c",
+    "accent_light": "#f87171",
+    "info": "#60a5fa",
+    "metal": "#3f3f46"
 }
 
 # ==================================================================
@@ -478,6 +499,19 @@ class FileScanSummary:
             return "NONE"
         best = max(relevant, key=lambda finding: PROBABILITY_RANK.get(finding.probability, 0))
         return best.probability
+
+
+def result_sort_value(
+    summary: FileScanSummary, column: str, med_high_only: bool, team_mode: str
+) -> object:
+    """Returns the value used to sort one result column."""
+    if column == "file_name":
+        return Path(summary.file_path).name.lower()
+    if column == "matches":
+        return len(summary.filtered_findings(med_high_only, team_mode))
+    if column == "folder":
+        return str(Path(summary.file_path).parent).lower()
+    return PROBABILITY_RANK.get(summary.highest_probability(med_high_only, team_mode), 0)
 
 
 # ==================================================================
@@ -1007,8 +1041,10 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
     when in Local Drive Only mode.
     """
 
-    def __init__(self, parent: tk.Tk, mega_mode: bool, mega_path: Path, local_root: Path, initial_dir: str) -> None:
+    def __init__(self, parent: tk.Tk, mega_mode: bool, mega_path: Path, local_root: Path, initial_dir: str, dark_mode: bool = False) -> None:
         super().__init__(parent)
+        theme = DARK_THEME if dark_mode else LIGHT_THEME
+        self.configure(bg=theme["bg"])
         self.mega_mode = mega_mode
         self.mega_path = mega_path.expanduser()
         self.local_root = local_root.expanduser()
@@ -1029,33 +1065,45 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
             if is_path_inside_folder(start_path, self.mega_path) or not start_path.exists():
                 start_path = self.local_root
         self.current_path = start_path
-        nav = tk.Frame(self, padx=10, pady=8)
+        nav = tk.Frame(self, padx=10, pady=8, bg=theme["bg"])
         nav.pack(side="top", fill="x")
-        self.up_btn = tk.Button(nav, text="Up One Folder", command=self.go_up_folder)
+        self.up_btn = tk.Button(
+            nav, text="Up One Folder", command=self.go_up_folder,
+            bg=theme["btn_bg"], fg=theme["btn_fg"]
+        )
         self.up_btn.pack(side="left")
-        self.path_lbl = tk.Label(nav, text=str(self.current_path), anchor="w", padx=10, font=("TkFixedFont", 9))
+        self.path_lbl = tk.Label(
+            nav, text=str(self.current_path), anchor="w", padx=10,
+            font=DESIGN_TOKENS["font_mono"], bg=theme["bg"], fg=theme["text"]
+        )
         self.path_lbl.pack(side="left", fill="x", expand=True)
-        list_frame = tk.Frame(self, padx=10, pady=4)
+        list_frame = tk.Frame(self, padx=10, pady=4, bg=theme["bg"])
         list_frame.pack(side="top", fill="both", expand=True)
-        self.listbox = tk.Listbox(list_frame, font=("TkDefaultFont", 10))
+        self.listbox = tk.Listbox(
+            list_frame, font=DESIGN_TOKENS["font_body"], bg=theme["entry_bg"], fg=theme["text"],
+            selectbackground=theme["tree_sel"], selectforeground=theme["text"]
+        )
         self.listbox.pack(side="left", fill="both", expand=True)
         scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview)
         scroll.pack(side="right", fill="y")
         self.listbox.configure(yscrollcommand=scroll.set)
         self.listbox.bind("<Double-1>", self.on_item_double_click)
-        bottom = tk.Frame(self, padx=10, pady=10)
+        bottom = tk.Frame(self, padx=10, pady=10, bg=theme["bg"])
         bottom.pack(side="bottom", fill="x")
         info = tk.Label(
             bottom,
             text="Double-click a [FOLDER] to enter it, or click 'Select Folder / File' to scan.",
-            fg="#4b5563"
+            fg=theme["metal"], bg=theme["bg"]
         )
         info.pack(side="left")
-        cancel_btn = tk.Button(bottom, text="Cancel", width=10, command=self.destroy)
+        cancel_btn = tk.Button(
+            bottom, text="Cancel", width=10, command=self.destroy,
+            bg=theme["btn_bg"], fg=theme["btn_fg"]
+        )
         cancel_btn.pack(side="right", padx=(6, 0))
         select_btn = tk.Button(
             bottom, text="Select Folder / File", width=20,
-            bg="#15803d", fg="white", font=("TkDefaultFont", 9, "bold"),
+            bg=theme["scan_bg"], fg="white", font=DESIGN_TOKENS["font_bold"],
             command=self.confirm_selection
         )
         select_btn.pack(side="right")
@@ -1147,6 +1195,8 @@ class MegaSensitiveHunterApp:
         self.currently_selected_file: Optional[FileScanSummary] = None
         self.themed_widgets: List[Tuple[tk.Widget, str]] = []
         self.toggle_status_vars: List[Tuple[tk.BooleanVar, tk.StringVar]] = []
+        self.sort_column = "probability"
+        self.sort_reverse = True
         # --- ALL BLUE TOGGLE SWITCHES BOUND TO LIVE UI VARIABLES ---
         self.mega_mode_var = tk.BooleanVar(value=START_IN_MEGA_MODE)
         self.redact_on_var = tk.BooleanVar(value=START_WITH_REDACTION_ON)
@@ -1185,6 +1235,10 @@ class MegaSensitiveHunterApp:
         self.build_bottom_status_bar()
         self.apply_color_theme()
         self.root.protocol("WM_DELETE_WINDOW", self.handle_window_close)
+        self.root.bind("<F5>", lambda _event: self.start_scan())
+        self.root.bind("<Escape>", lambda _event: self.stop_scan())
+        self.root.bind("<Control-Shift-c>", lambda _event: self.copy_folder_directory())
+        self.root.bind("<Control-Shift-f>", lambda _event: self.copy_findings())
 
     # ------------------------------------------------------------------
     # UI LAYOUT BUILDERS
@@ -1277,10 +1331,11 @@ class MegaSensitiveHunterApp:
         self.register_widget(extension_entry, "entry")
 
     def build_all_blue_toggles_panel(self) -> None:
-        """Displays every feature switch as a vertical numbered ON/OFF list."""
+        """Displays grouped, collapsible feature switches in script order."""
         self.toggles_box = tk.LabelFrame(
-            self.root, text=" BLUE TOGGLE SWITCHES — Vertical ON/OFF List ",
-            padx=10, pady=6, font=("TkDefaultFont", 9, "bold")
+            self.root, text=" FEATURE TOGGLES — Vertical ON/OFF List ",
+            padx=DESIGN_TOKENS["spacing_lg"], pady=DESIGN_TOKENS["spacing_md"],
+            font=DESIGN_TOKENS["font_bold"]
         )
         self.toggles_box.pack(side="top", fill="x", padx=12, pady=(6, 4))
         self.register_widget(self.toggles_box, "blue_box")
@@ -1302,28 +1357,61 @@ class MegaSensitiveHunterApp:
             ("15. Red Team (All Findings)", self.red_team_var, self.on_red_team_toggle),
             ("16. Blue Team (Medium/High Only)", self.blue_team_var, self.on_blue_team_toggle),
         ]
-        for label, variable, command in toggle_entries:
-            self.make_vertical_toggle(label, variable, command)
+        toggle_groups = [
+            ("Detection & Results", toggle_entries[0:5]),
+            ("Scan Behavior", toggle_entries[5:8]),
+            ("Appearance & Diagnostics", toggle_entries[8:11]),
+            ("Advanced Scanning", toggle_entries[11:14]),
+            ("Team Modes", toggle_entries[14:16]),
+        ]
+        for title, entries in toggle_groups:
+            self.make_toggle_section(title, entries)
 
-    def make_vertical_toggle(self, label: str, variable: tk.BooleanVar, command=None) -> None:
-        row = tk.Frame(self.toggles_box)
-        row.pack(side="top", fill="x", pady=1)
+    def make_toggle_section(self, title: str, entries: list) -> None:
+        section = tk.Frame(self.toggles_box)
+        section.pack(side="top", fill="x", pady=(DESIGN_TOKENS["spacing_sm"], 0))
+        self.register_widget(section, "blue_box")
+        content = tk.Frame(section)
+        self.register_widget(content, "blue_box")
+        state = {"expanded": True, "title": title}
+        header = tk.Button(
+            section, text=f"▼ {title}", anchor="w", relief="flat",
+            font=DESIGN_TOKENS["font_bold"], takefocus=True,
+            command=lambda: self.toggle_section(content, header, state)
+        )
+        header.pack(side="top", fill="x")
+        self.register_widget(header, "btn")
+        content.pack(side="top", fill="x")
+        for label, variable, command in entries:
+            self.make_vertical_toggle(label, variable, command, content)
+
+    def toggle_section(self, content: tk.Frame, header: tk.Button, state: dict) -> None:
+        if state["expanded"]:
+            content.pack_forget()
+            header.config(text=f"▶ {state['title']}")
+        else:
+            content.pack(side="top", fill="x")
+            header.config(text=f"▼ {state['title']}")
+        state["expanded"] = not state["expanded"]
+        self.refresh_toggle_statuses()
+
+    def make_vertical_toggle(self, label: str, variable: tk.BooleanVar, command=None, parent=None) -> None:
+        container = parent if parent is not None else self.toggles_box
+        row = tk.Frame(container)
+        row.pack(side="top", fill="x", pady=DESIGN_TOKENS["spacing_xs"])
         self.register_widget(row, "blue_box")
         status_var = tk.StringVar(value=toggle_state_text(variable.get()))
         self.toggle_status_vars.append((variable, status_var))
         toggle = tk.Checkbutton(
-            row,
-            text=label,
-            variable=variable,
-            font=("TkDefaultFont", 9, "bold"),
-            command=lambda: self.on_vertical_toggle(command)
+            row, text=label, variable=variable, font=DESIGN_TOKENS["font_bold"],
+            takefocus=True, command=lambda: self.on_vertical_toggle(command)
         )
         toggle.pack(side="left")
         self.register_widget(toggle, "blue_chk")
         status_label = tk.Label(
-            row, textvariable=status_var, font=("TkDefaultFont", 9, "bold"), anchor="w"
+            row, textvariable=status_var, font=DESIGN_TOKENS["font_bold"], anchor="w"
         )
-        status_label.pack(side="left", padx=(12, 0))
+        status_label.pack(side="left", padx=(DESIGN_TOKENS["spacing_lg"], 0))
         self.register_widget(status_label, "blue_lbl")
 
     def refresh_toggle_statuses(self) -> None:
@@ -1401,16 +1489,23 @@ class MegaSensitiveHunterApp:
         tree_frame = tk.Frame(left)
         tree_frame.pack(side="top", fill="both", expand=True, padx=6, pady=(0, 6))
         self.register_widget(tree_frame, "panel")
-        columns = ("probability", "file_name", "matches", "folder")
+        columns = ("probability", "team", "file_name", "matches", "folder")
         self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="browse")
-        self.tree.heading("probability", text="Probability")
-        self.tree.heading("file_name", text="File Name")
-        self.tree.heading("matches", text="Matches")
-        self.tree.heading("folder", text="Folder Location")
-        self.tree.column("probability", width=95, anchor="center")
-        self.tree.column("file_name", width=190, anchor="w")
-        self.tree.column("matches", width=75, anchor="center")
-        self.tree.column("folder", width=260, anchor="w")
+        headings = (
+            ("probability", "Probability"), ("team", "Team"),
+            ("file_name", "File Name"), ("matches", "Matches"),
+            ("folder", "Folder Location")
+        )
+        for column, title in headings:
+            self.tree.heading(
+                column, text=title,
+                command=lambda selected=column: self.sort_results_by(selected)
+            )
+        self.tree.column("probability", width=85, anchor="center")
+        self.tree.column("team", width=70, anchor="center")
+        self.tree.column("file_name", width=170, anchor="w")
+        self.tree.column("matches", width=70, anchor="center")
+        self.tree.column("folder", width=250, anchor="w")
         self.tree.pack(side="left", fill="both", expand=True)
         tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         tree_scroll.pack(side="right", fill="y")
@@ -1437,12 +1532,16 @@ class MegaSensitiveHunterApp:
         copy_btn = tk.Button(toolbar, text="Copy Preview", command=self.copy_preview_text)
         copy_btn.pack(side="left", padx=(8, 0))
         self.register_widget(copy_btn, "btn")
+        copy_findings_btn = tk.Button(toolbar, text="Copy Findings", command=self.copy_findings)
+        copy_findings_btn.pack(side="left", padx=(8, 0))
+        self.register_widget(copy_findings_btn, "btn")
         text_frame = tk.Frame(right)
         text_frame.pack(side="top", fill="both", expand=True, padx=6, pady=(0, 6))
         self.register_widget(text_frame, "panel")
         self.preview_box = tk.Text(
             text_frame, wrap="none", state="disabled",
-            font=("TkFixedFont", 10), padx=8, pady=8
+            font=DESIGN_TOKENS["font_mono"],
+            padx=DESIGN_TOKENS["spacing_md"], pady=DESIGN_TOKENS["spacing_md"]
         )
         self.preview_box.pack(side="left", fill="both", expand=True)
         text_scroll = ttk.Scrollbar(text_frame, orient="vertical", command=self.preview_box.yview)
@@ -1502,7 +1601,8 @@ class MegaSensitiveHunterApp:
             mega_mode=self.mega_mode_var.get(),
             mega_path=Path(MEGA_MOUNT_FOLDER),
             local_root=Path(LOCAL_DRIVE_ROOT_FOLDER),
-            initial_dir=self.folder_var.get().strip()
+            initial_dir=self.folder_var.get().strip(),
+            dark_mode=self.dark_mode_var.get()
         )
         self.root.wait_window(dialog)
         if dialog.selected_folder:
@@ -1538,7 +1638,10 @@ class MegaSensitiveHunterApp:
                     widget.configure(
                         bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"],
                         activebackground=theme["toggle_blue_bg"], activeforeground=theme["toggle_blue_fg"],
-                        selectcolor=theme["entry_bg"]
+                        selectcolor=theme["entry_bg"],
+                        highlightthickness=DESIGN_TOKENS["focus_width"],
+                        highlightbackground=theme.get("metal", theme["btn_bg"]),
+                        highlightcolor=theme.get("accent_light", theme["text"])
                     )
                 elif role == "panel":
                     widget.configure(bg=theme["panel"])
@@ -1549,22 +1652,50 @@ class MegaSensitiveHunterApp:
                 elif role == "entry":
                     widget.configure(
                         bg=theme["entry_bg"], fg=theme["text"],
-                        insertbackground=theme["text"], relief="solid", bd=1
+                        insertbackground=theme["text"], relief="solid", bd=1,
+                        highlightthickness=DESIGN_TOKENS["focus_width"],
+                        highlightbackground=theme.get("metal", theme["entry_bg"]),
+                        highlightcolor=theme.get("accent_light", theme["text"])
                     )
                 elif role == "btn":
-                    widget.configure(bg=theme["btn_bg"], fg=theme["btn_fg"])
+                    widget.configure(
+                        bg=theme["btn_bg"], fg=theme["btn_fg"], relief="raised", bd=1,
+                        activebackground=theme.get("accent", theme["btn_bg"]),
+                        activeforeground=theme["btn_fg"],
+                        highlightthickness=DESIGN_TOKENS["focus_width"],
+                        highlightbackground=theme.get("metal", theme["btn_bg"]),
+                        highlightcolor=theme.get("accent_light", theme["text"])
+                    )
                 elif role == "scan_btn":
-                    widget.configure(bg=theme["scan_bg"], fg="white")
+                    widget.configure(
+                        bg=theme["scan_bg"], fg="white", relief="raised", bd=1,
+                        activebackground=theme["accent"], activeforeground="white",
+                        highlightthickness=DESIGN_TOKENS["focus_width"],
+                        highlightbackground=theme["metal"], highlightcolor=theme["accent_light"]
+                    )
                 elif role == "pause_btn":
-                    widget.configure(bg=theme["pause_bg"], fg="white")
+                    widget.configure(
+                        bg=theme["pause_bg"], fg="white", relief="raised", bd=1,
+                        activebackground=theme["accent"], activeforeground="white",
+                        highlightthickness=DESIGN_TOKENS["focus_width"],
+                        highlightbackground=theme["metal"], highlightcolor=theme["accent_light"]
+                    )
                 elif role == "stop_btn":
-                    widget.configure(bg=theme["stop_bg"], fg="white")
+                    widget.configure(
+                        bg=theme["stop_bg"], fg="white", relief="raised", bd=1,
+                        activebackground=theme["accent"], activeforeground="white",
+                        highlightthickness=DESIGN_TOKENS["focus_width"],
+                        highlightbackground=theme["metal"], highlightcolor=theme["accent_light"]
+                    )
                 elif role == "status":
                     widget.configure(bg=theme["status_bg"], fg=theme["text"])
             except tk.TclError:
                 pass
         self.update_mode_badge()
-        self.preview_box.configure(bg=theme["panel"], fg=theme["text"], insertbackground=theme["text"])
+        self.preview_box.configure(
+            bg=theme["panel"], fg=theme["text"], insertbackground=theme["accent_light"],
+            selectbackground=theme["tree_sel"], selectforeground=theme["text"]
+        )
         style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
@@ -1575,9 +1706,9 @@ class MegaSensitiveHunterApp:
             background=theme["tree_bg"],
             fieldbackground=theme["tree_bg"],
             foreground=theme["text"],
-            rowheight=24
+            rowheight=DESIGN_TOKENS["tree_row_height"]
         )
-        style.configure("Treeview.Heading", background=theme["btn_bg"], foreground=theme["btn_fg"])
+        style.configure("Treeview.Heading", background=theme["btn_bg"], foreground=theme["accent_light"])
         style.map(
             "Treeview",
             background=[("selected", theme["tree_sel"])],
@@ -1926,6 +2057,14 @@ class MegaSensitiveHunterApp:
         self.refresh_filtered_file_list(keep_selection=True)
         self.render_selected_file_preview()
 
+    def sort_results_by(self, column: str) -> None:
+        if self.sort_column == column:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_column = column
+            self.sort_reverse = column in ("probability", "matches")
+        self.refresh_filtered_file_list(keep_selection=True)
+
     def refresh_filtered_file_list(self, keep_selection: bool = False) -> None:
         selected_path = (
             self.currently_selected_file.file_path
@@ -1939,10 +2078,8 @@ class MegaSensitiveHunterApp:
             if summary.filtered_findings(med_high_only, team_mode):
                 filtered.append(summary)
         filtered.sort(
-            key=lambda item: (
-                -PROBABILITY_RANK.get(item.highest_probability(med_high_only, team_mode), 0),
-                -len(item.filtered_findings(med_high_only, team_mode))
-            )
+            key=lambda item: result_sort_value(item, self.sort_column, med_high_only, team_mode),
+            reverse=self.sort_reverse
         )
         self.displayed_results = filtered
         for row in self.tree.get_children():
@@ -1952,8 +2089,12 @@ class MegaSensitiveHunterApp:
             path_obj = Path(summary.file_path)
             prob = summary.highest_probability(med_high_only, team_mode)
             count = len(summary.filtered_findings(med_high_only, team_mode))
+            team_badge = {"RED": "[RED]", "BLUE": "[BLUE]"}.get(team_mode, "[STD]")
             iid = str(idx)
-            self.tree.insert("", "end", iid=iid, values=(prob, path_obj.name, count, str(path_obj.parent)))
+            self.tree.insert(
+                "", "end", iid=iid,
+                values=(prob, team_badge, path_obj.name, count, str(path_obj.parent))
+            )
             if selected_path and summary.file_path == selected_path:
                 restored_iid = iid
         if restored_iid is not None:
@@ -2096,7 +2237,7 @@ class MegaSensitiveHunterApp:
     # ------------------------------------------------------------------
 
     def on_folder_column_double_click(self, event) -> None:
-        if self.tree.identify_column(event.x) == "#4":
+        if self.tree.identify_column(event.x) == "#5":
             self.copy_folder_directory()
 
     def copy_folder_directory(self) -> None:
@@ -2119,6 +2260,27 @@ class MegaSensitiveHunterApp:
             self.status_message_var.set(f"Opened folder: {folder}")
         except OSError as error:
             self.show_error("Error Opening Folder", error)
+
+    def copy_findings(self) -> None:
+        if self.currently_selected_file is None:
+            messagebox.showinfo("No File Selected", "Click a file in the left list first.")
+            return
+        findings = self.currently_selected_file.filtered_findings(
+            self.med_high_only_var.get(), self.result_team_mode()
+        )
+        if not findings:
+            self.status_message_var.set("No visible findings to copy.")
+            return
+        redact_on = self.redact_on_var.get()
+        lines = []
+        for finding in findings:
+            value = "[REDACTED]" if redact_on else finding.raw_secret
+            lines.append(f"Line {finding.line_number} [{finding.probability}] {finding.rule_name}: {value}")
+        content = "\n".join(lines)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self.root.update()
+        self.status_message_var.set("Findings copied to clipboard.")
 
     def copy_preview_text(self) -> None:
         content = self.preview_box.get("1.0", "end-1c").strip()
