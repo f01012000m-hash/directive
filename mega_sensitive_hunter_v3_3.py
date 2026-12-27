@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 
-MEGA & LOCAL SENSITIVE DATA HUNTER v3.2 (mega_sensitive_hunter_v3_2.py)
+MEGA & LOCAL SENSITIVE DATA HUNTER v3.3 (mega_sensitive_hunter_v3_3.py)
 
 What this program does (in plain language):
 This script helps you find passwords, API keys, and personal information
@@ -26,7 +26,7 @@ Matches are color-highlighted in the preview: red = Critical, orange = High, yel
 
 Quick start (about 30 seconds):
     1. Install Python 3 and Tkinter (setup steps below).
-    2. Run: python3 mega_sensitive_hunter_v3_2.py
+    2. Run: python3 mega_sensitive_hunter_v3_3.py
     3. Click "Browse Folder/File..." to choose a folder, then "Start Scan".
     You will see: settings and toggles at the top, a list of files with
     matches on the left, and a preview on the right. Sensitive values are
@@ -38,8 +38,8 @@ defaults are safe, so you can simply run it.
 
 One-time setup on Ubuntu:
     sudo apt update && sudo apt install -y python3-tk
-    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_2.py
-    /home/developer/Documents/mega_sensitive_hunter_v3_2.py
+    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_3.py
+    /home/developer/Documents/mega_sensitive_hunter_v3_3.py
 
 """
 
@@ -84,6 +84,7 @@ MAX_PREVIEW_LINE_CHARACTERS = 400
 
 # Where saved keyword presets are stored in your home folder
 PRESET_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_presets.json"
+FILTER_PRESET_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_filter_presets.json"
 
 # Minimum Shannon entropy for a random-looking token to be flagged
 ENTROPY_THRESHOLD = 4.5
@@ -197,6 +198,11 @@ START_WITH_RED_TEAM = False
 # True  = Yes / ON  (Shows only Medium and High findings)
 # False = No  / OFF (Uses the normal probability filter unless Red Team is active)
 START_WITH_BLUE_TEAM = False
+
+# TOGGLE 17 - Reduce UI animation for accessibility and performance?
+# True  = Yes / ON  (Uses static scan status text and disables the optional pulse)
+# False = No  / OFF (Allows the optional subtle scan-status pulse)
+START_WITH_REDUCED_MOTION = True
 
 # ---------- END OF FEATURE TOGGLE ZONE ----------
 
@@ -414,7 +420,13 @@ LIGHT_THEME = {
     "high": "#c2410c",
     "high_text": "#111827",
     "medium": "#ca8a04",
-    "medium_text": "#111827"
+    "medium_text": "#111827",
+    "summary_bg": "#e5e7eb",
+    "summary_fg": "#111827",
+    "filter_bg": "#e5e7eb",
+    "filter_fg": "#111827",
+    "muted_text": "#4b5563",
+    "focus_ring": "#7f1d1d"
 }
 DARK_THEME = {
     "bg": "#0b0d10",
@@ -442,7 +454,13 @@ DARK_THEME = {
     "high": "#9a3412",
     "high_text": "#ffedd5",
     "medium": "#a16207",
-    "medium_text": "#fef3c7"
+    "medium_text": "#fef3c7",
+    "summary_bg": "#1f2937",
+    "summary_fg": "#e5e7eb",
+    "filter_bg": "#3b1d24",
+    "filter_fg": "#f3f4f6",
+    "muted_text": "#9ca3af",
+    "focus_ring": "#e5a3a3"
 }
 
 # ==================================================================
@@ -511,6 +529,17 @@ class FileScanSummary:
             return "NONE"
         best = max(relevant, key=lambda finding: PROBABILITY_RANK.get(finding.probability, 0))
         return best.probability
+
+
+def severity_counts(
+    summaries: Sequence[FileScanSummary], med_high_only: bool, team_mode: str
+) -> Dict[str, int]:
+    """Counts visible findings by probability for the summary dashboard."""
+    counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for summary in summaries:
+        for finding in summary.filtered_findings(med_high_only, team_mode):
+            counts[finding.probability] = counts.get(finding.probability, 0) + 1
+    return counts
 
 
 def result_sort_value(
@@ -640,6 +669,29 @@ def write_json_atomic(path: Path, data: dict) -> None:
             pass
 
 
+def read_json_object(path: Path) -> dict:
+    """Reads a JSON object and rejects arrays, scalars, and malformed structures."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object.")
+    return data
+
+
+def normalize_filter_preset(data: dict) -> dict:
+    """Validates and normalizes saved result-filter settings."""
+    if not isinstance(data, dict):
+        raise ValueError("Filter preset must contain a JSON object.")
+    normalized = {}
+    for key in ("med_high_only", "red_team", "blue_team", "hidden_files"):
+        value = data.get(key, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"Filter preset field '{key}' must be true or false.")
+        normalized[key] = value
+    if normalized["red_team"] and normalized["blue_team"]:
+        raise ValueError("Red Team and Blue Team cannot both be enabled.")
+    return normalized
+
+
 def compile_all_rules(ignore_case: bool) -> List[dict]:
     """Pre-compiles all detection regex patterns once for fast scanning."""
     flags = re.IGNORECASE if ignore_case else 0
@@ -659,6 +711,15 @@ def compile_all_rules(ignore_case: bool) -> List[dict]:
 def toggle_state_text(is_on: bool) -> str:
     """Returns the visible ON/OFF and TRUE/FALSE state for a toggle."""
     return "ON (TRUE)" if is_on else "OFF (FALSE)"
+
+
+def scan_indicator_text(scan_in_progress: bool, reduced_motion: bool, tick: int) -> str:
+    """Returns scan-button text with an optional reduced-motion-aware pulse."""
+    if not scan_in_progress:
+        return "Start Scan"
+    if reduced_motion:
+        return "Scanning…"
+    return "Scanning…" if tick % 2 else "Scanning… ·"
 
 
 def build_context_excerpt(
@@ -1241,7 +1302,7 @@ class MegaSensitiveHunterApp:
 
     def __init__(self, root: tk.Tk, startup_folder: str) -> None:
         self.root = root
-        self.root.title("MEGA & Local Sensitive Data Hunter v3.2 — Ubuntu Scanner")
+        self.root.title("MEGA & Local Sensitive Data Hunter v3.3 — Ubuntu Scanner")
         self.root.geometry("1340x1000")
         self.root.minsize(1200, 800)
         # Threading & scan state
@@ -1257,8 +1318,11 @@ class MegaSensitiveHunterApp:
         self.currently_selected_file: Optional[FileScanSummary] = None
         self.themed_widgets: List[Tuple[tk.Widget, str]] = []
         self.toggle_status_vars: List[Tuple[tk.BooleanVar, tk.StringVar]] = []
+        self.toggle_controls: List[tk.Widget] = []
         self.sort_column = "probability"
         self.sort_reverse = True
+        self.scan_pulse_job: Optional[str] = None
+        self.scan_pulse_tick = 0
         # --- ALL FEATURE TOGGLES BOUND TO LIVE UI VARIABLES ---
         self.mega_mode_var = tk.BooleanVar(value=START_IN_MEGA_MODE)
         self.redact_on_var = tk.BooleanVar(value=START_WITH_REDACTION_ON)
@@ -1277,6 +1341,7 @@ class MegaSensitiveHunterApp:
         self.hidden_files_var = tk.BooleanVar(value=START_WITH_HIDDEN_FILES)
         self.red_team_var = tk.BooleanVar(value=START_WITH_RED_TEAM)
         self.blue_team_var = tk.BooleanVar(value=START_WITH_BLUE_TEAM)
+        self.reduced_motion_var = tk.BooleanVar(value=START_WITH_REDUCED_MOTION)
         # Determine initial folder based on Toggle 0 (MEGA vs Local Mode)
         default_dir = startup_folder if startup_folder else (
             MEGA_MOUNT_FOLDER if START_IN_MEGA_MODE else LOCAL_DRIVE_ROOT_FOLDER
@@ -1300,6 +1365,9 @@ class MegaSensitiveHunterApp:
         self.root.bind("<Escape>", lambda _event: self.stop_scan())
         self.root.bind("<Control-Shift-c>", lambda _event: self.copy_folder_directory())
         self.root.bind("<Control-Shift-f>", lambda _event: self.copy_findings())
+        self.root.bind("<F6>", lambda _event: self.focus_results())
+        self.root.bind("<F7>", lambda _event: self.focus_preview())
+        self.root.bind("<F8>", lambda _event: self.focus_toggles())
 
     # ------------------------------------------------------------------
     # UI LAYOUT BUILDERS
@@ -1417,6 +1485,7 @@ class MegaSensitiveHunterApp:
             ("14. Hidden Files", self.hidden_files_var, None),
             ("15. Red Team (All Findings)", self.red_team_var, self.on_red_team_toggle),
             ("16. Blue Team (Medium/High Only)", self.blue_team_var, self.on_blue_team_toggle),
+            ("17. Reduced Motion (No Pulse)", self.reduced_motion_var, self.on_reduced_motion_toggle),
         ]
         toggle_groups = [
             ("Detection & Results", toggle_entries[0:5]),
@@ -1424,9 +1493,17 @@ class MegaSensitiveHunterApp:
             ("Appearance & Diagnostics", toggle_entries[8:11]),
             ("Advanced Scanning", toggle_entries[11:14]),
             ("Team Modes", toggle_entries[14:16]),
+            ("Accessibility", toggle_entries[16:17]),
         ]
         for title, entries in toggle_groups:
             self.make_toggle_section(title, entries)
+        focus_help = tk.Label(
+            self.toggles_box,
+            text="Keyboard: Tab/Shift+Tab moves between controls. F6 = results, F7 = preview, F8 = toggles. Enter opens a selected result.",
+            wraplength=220, justify="left", font=DESIGN_TOKENS["font_body"]
+        )
+        focus_help.pack(side="top", fill="x", padx=4, pady=(8, 2))
+        self.register_widget(focus_help, "muted_lbl")
 
     def make_toggle_section(self, title: str, entries: list) -> None:
         section = tk.Frame(self.toggles_box)
@@ -1470,6 +1547,7 @@ class MegaSensitiveHunterApp:
         )
         toggle.pack(side="left")
         self.register_widget(toggle, "blue_chk")
+        self.toggle_controls.append(toggle)
         status_label = tk.Label(
             row, textvariable=status_var, font=DESIGN_TOKENS["font_bold"], anchor="w"
         )
@@ -1484,6 +1562,47 @@ class MegaSensitiveHunterApp:
         if command is not None:
             command()
         self.refresh_toggle_statuses()
+
+    def on_reduced_motion_toggle(self) -> None:
+        """Applies the reduced-motion preference to the active scan indicator."""
+        if self.reduced_motion_var.get():
+            self.cancel_scan_pulse()
+            self.update_scan_indicator()
+        elif self.scan_in_progress:
+            self.start_scan_pulse()
+
+    def update_scan_indicator(self) -> None:
+        self.start_btn.config(text=scan_indicator_text(
+            self.scan_in_progress, self.reduced_motion_var.get(), self.scan_pulse_tick
+        ))
+
+    def cancel_scan_pulse(self) -> None:
+        if self.scan_pulse_job is not None:
+            try:
+                self.root.after_cancel(self.scan_pulse_job)
+            except (AttributeError, tk.TclError):
+                pass
+            self.scan_pulse_job = None
+
+    def start_scan_pulse(self) -> None:
+        self.cancel_scan_pulse()
+        self.scan_pulse_tick = 0
+        self.update_scan_indicator()
+        if self.scan_in_progress and not self.reduced_motion_var.get():
+            self.scan_pulse_job = self.root.after(500, self.pulse_scan_indicator)
+
+    def pulse_scan_indicator(self) -> None:
+        self.scan_pulse_job = None
+        if not self.scan_in_progress:
+            return
+        self.scan_pulse_tick += 1
+        self.update_scan_indicator()
+        if not self.reduced_motion_var.get():
+            self.scan_pulse_job = self.root.after(500, self.pulse_scan_indicator)
+
+    def stop_scan_indicator(self) -> None:
+        self.cancel_scan_pulse()
+        self.start_btn.config(text="Start Scan")
 
     def build_progress_and_action_bar(self) -> None:
         bar = tk.Frame(self.root, padx=12, pady=6)
@@ -1544,6 +1663,15 @@ class MegaSensitiveHunterApp:
         )
         left_title.pack(side="top", fill="x", padx=6, pady=(6, 4))
         self.register_widget(left_title, "panel_lbl")
+        self.summary_var = tk.StringVar(
+            value="Visible findings: 0 critical | 0 high | 0 medium | 0 low"
+        )
+        self.summary_label = tk.Label(
+            left, textvariable=self.summary_var, anchor="w",
+            font=DESIGN_TOKENS["font_bold"], padx=6, pady=3
+        )
+        self.summary_label.pack(side="top", fill="x", padx=6, pady=(0, 4))
+        self.register_widget(self.summary_label, "summary_lbl")
         result_toolbar = tk.Frame(left)
         result_toolbar.pack(side="top", fill="x", padx=6, pady=(0, 4))
         self.register_widget(result_toolbar, "panel")
@@ -1552,11 +1680,23 @@ class MegaSensitiveHunterApp:
         )
         copy_folder_btn.pack(side="left")
         self.register_widget(copy_folder_btn, "btn")
+        save_filter_btn = tk.Button(
+            result_toolbar, text="Save Filter", command=self.save_filter_preset
+        )
+        save_filter_btn.pack(side="left", padx=(6, 0))
+        self.register_widget(save_filter_btn, "filter_btn")
+        load_filter_btn = tk.Button(
+            result_toolbar, text="Load Filter", command=self.load_filter_preset
+        )
+        load_filter_btn.pack(side="left", padx=(6, 0))
+        self.register_widget(load_filter_btn, "filter_btn")
         tree_frame = tk.Frame(left)
         tree_frame.pack(side="top", fill="both", expand=True, padx=6, pady=(0, 6))
         self.register_widget(tree_frame, "panel")
         columns = ("probability", "team", "file_name", "matches", "folder")
-        self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(
+            tree_frame, columns=columns, show="headings", selectmode="browse", takefocus=True
+        )
         headings = (
             ("probability", "Probability"), ("team", "Team"),
             ("file_name", "File Name"), ("matches", "Matches"),
@@ -1580,6 +1720,7 @@ class MegaSensitiveHunterApp:
         self.tree.configure(yscrollcommand=tree_scroll.set, xscrollcommand=tree_scroll_x.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_file_row_clicked)
         self.tree.bind("<Double-1>", self.on_folder_column_double_click)
+        self.tree.bind("<Return>", self.on_file_row_clicked)
 
     def build_preview_pane(self) -> None:
         right = tk.Frame(self.paned)
@@ -1608,7 +1749,7 @@ class MegaSensitiveHunterApp:
         self.register_widget(text_frame, "panel")
         self.preview_box = tk.Text(
             text_frame, wrap="none", state="disabled",
-            font=DESIGN_TOKENS["font_mono"],
+            font=DESIGN_TOKENS["font_mono"], takefocus=True,
             padx=DESIGN_TOKENS["spacing_md"], pady=DESIGN_TOKENS["spacing_md"]
         )
         self.preview_box.pack(side="left", fill="both", expand=True)
@@ -1684,6 +1825,21 @@ class MegaSensitiveHunterApp:
     def register_widget(self, widget: tk.Widget, role: str) -> None:
         self.themed_widgets.append((widget, role))
 
+    def focus_results(self) -> None:
+        """Moves keyboard focus to the results table."""
+        self.tree.focus_set()
+
+    def focus_preview(self) -> None:
+        """Moves keyboard focus to the finding preview."""
+        self.preview_box.focus_set()
+
+    def focus_toggles(self) -> None:
+        """Moves keyboard focus to the first feature toggle."""
+        if self.toggle_controls:
+            self.toggle_controls[0].focus_set()
+        else:
+            self.toggles_box.focus_set()
+
     def show_error(self, title: str, error: Exception) -> None:
         """Shows a friendly error dialog; full tracebacks only in debug mode."""
         message = str(error)
@@ -1698,6 +1854,8 @@ class MegaSensitiveHunterApp:
             "panel": {"bg": theme["panel"]},
             "lbl": {"bg": theme["bg"], "fg": theme["text"]},
             "panel_lbl": {"bg": theme["panel"], "fg": theme["text"]},
+            "summary_lbl": {"bg": theme["summary_bg"], "fg": theme["summary_fg"]},
+            "muted_lbl": {"bg": theme["toggle_blue_bg"], "fg": theme["muted_text"]},
             "status": {"bg": theme["status_bg"], "fg": theme["text"]},
         }
         if role in simple_roles:
@@ -1712,7 +1870,7 @@ class MegaSensitiveHunterApp:
                 selectcolor=theme["entry_bg"],
                 highlightthickness=DESIGN_TOKENS["focus_width"],
                 highlightbackground=theme.get("metal", theme["btn_bg"]),
-                highlightcolor=theme.get("accent_light", theme["text"])
+                highlightcolor=theme.get("focus_ring", theme.get("accent_light", theme["text"]))
             )
         elif role == "entry":
             widget.configure(
@@ -1720,7 +1878,7 @@ class MegaSensitiveHunterApp:
                 insertbackground=theme["text"], relief="solid", bd=1,
                 highlightthickness=DESIGN_TOKENS["focus_width"],
                 highlightbackground=theme.get("metal", theme["entry_bg"]),
-                highlightcolor=theme.get("accent_light", theme["text"])
+                highlightcolor=theme.get("focus_ring", theme.get("accent_light", theme["text"]))
             )
         elif role == "btn":
             widget.configure(
@@ -1729,7 +1887,15 @@ class MegaSensitiveHunterApp:
                 activeforeground=theme["btn_fg"],
                 highlightthickness=DESIGN_TOKENS["focus_width"],
                 highlightbackground=theme.get("metal", theme["btn_bg"]),
-                highlightcolor=theme.get("accent_light", theme["text"])
+                highlightcolor=theme.get("focus_ring", theme.get("accent_light", theme["text"]))
+            )
+        elif role == "filter_btn":
+            widget.configure(
+                bg=theme["filter_bg"], fg=theme["filter_fg"], relief="raised", bd=1,
+                activebackground=theme["accent"], activeforeground=theme["filter_fg"],
+                highlightthickness=DESIGN_TOKENS["focus_width"],
+                highlightbackground=theme.get("metal", theme["filter_bg"]),
+                highlightcolor=theme["focus_ring"]
             )
         elif role in ("scan_btn", "pause_btn", "stop_btn"):
             background = theme[role.replace("_btn", "_bg")]
@@ -1737,12 +1903,12 @@ class MegaSensitiveHunterApp:
                 bg=background, fg="white", relief="raised", bd=1,
                 activebackground=theme["accent"], activeforeground="white",
                 highlightthickness=DESIGN_TOKENS["focus_width"],
-                highlightbackground=theme["metal"], highlightcolor=theme["accent_light"]
+                highlightbackground=theme["metal"], highlightcolor=theme["focus_ring"]
             )
 
     def configure_preview_theme(self, theme: dict) -> None:
         self.preview_box.configure(
-            bg=theme["panel"], fg=theme["text"], insertbackground=theme["accent_light"],
+            bg=theme["panel"], fg=theme["text"], insertbackground=theme["focus_ring"],
             selectbackground=theme["tree_sel"], selectforeground=theme["text"]
         )
 
@@ -1787,7 +1953,7 @@ class MegaSensitiveHunterApp:
             "[Desktop Entry]\n"
             "Version=1.0\n"
             "Type=Application\n"
-            "Name=MEGA & Local Data Hunter v3.2\n"
+            "Name=MEGA & Local Data Hunter v3.3\n"
             "Comment=Scan MEGA storage or local drives for passwords, keys, usernames, and PII\n"
             f'Exec=/usr/bin/env python3 "{script_path}"\n'
             "Icon=system-search\n"
@@ -1826,7 +1992,7 @@ class MegaSensitiveHunterApp:
             messagebox.showinfo(
                 "Desktop Shortcut Created",
                 "Launcher created at:\n" + "\n".join(created) +
-                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.2' on your Desktop "
+                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.3' on your Desktop "
                 "or open it from your Ubuntu Applications menu without opening a terminal."
             )
             self.status_message_var.set("Desktop shortcut created successfully.")
@@ -1858,14 +2024,56 @@ class MegaSensitiveHunterApp:
         except OSError as error:
             self.show_error("Save Error", error)
 
+    def filter_preset_data(self) -> dict:
+        return {
+            "med_high_only": self.med_high_only_var.get(),
+            "red_team": self.red_team_var.get(),
+            "blue_team": self.blue_team_var.get(),
+            "hidden_files": self.hidden_files_var.get(),
+        }
+
+    def save_filter_preset(self) -> None:
+        if self.dry_run_var.get():
+            messagebox.showinfo(
+                "Dry Run",
+                f"DRY RUN is ON: result filters would be saved to {FILTER_PRESET_SAVE_FILE}.\nNothing was written."
+            )
+            return
+        if FILTER_PRESET_SAVE_FILE.exists():
+            overwrite = messagebox.askyesno(
+                "Filter Preset Already Exists",
+                f"A saved filter preset already exists at {FILTER_PRESET_SAVE_FILE}.\nOverwrite it?"
+            )
+            if not overwrite:
+                return
+        try:
+            write_json_atomic(FILTER_PRESET_SAVE_FILE, self.filter_preset_data())
+            self.status_message_var.set(f"Saved result filters to {FILTER_PRESET_SAVE_FILE}")
+        except OSError as error:
+            self.show_error("Save Filter Error", error)
+
+    def load_filter_preset(self) -> None:
+        if not FILTER_PRESET_SAVE_FILE.exists():
+            messagebox.showinfo("No Saved Filter", f"No filter preset found at {FILTER_PRESET_SAVE_FILE}")
+            return
+        try:
+            preset = normalize_filter_preset(read_json_object(FILTER_PRESET_SAVE_FILE))
+            self.med_high_only_var.set(preset["med_high_only"])
+            self.red_team_var.set(preset["red_team"])
+            self.blue_team_var.set(preset["blue_team"])
+            self.hidden_files_var.set(preset["hidden_files"])
+            self.refresh_toggle_statuses()
+            self.on_live_probability_filter_toggle()
+            self.status_message_var.set(f"Loaded result filters from {FILTER_PRESET_SAVE_FILE}")
+        except (OSError, ValueError, TypeError) as error:
+            self.show_error("Load Filter Error", error)
+
     def load_keyword_preset(self) -> None:
         if not PRESET_SAVE_FILE.exists():
             messagebox.showinfo("No Saved Preset", f"No preset file found at {PRESET_SAVE_FILE}")
             return
         try:
-            data = json.loads(PRESET_SAVE_FILE.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("Preset must contain a JSON object.")
+            data = read_json_object(PRESET_SAVE_FILE)
             keywords = data.get("keywords", [])
             if not isinstance(keywords, list) or not all(isinstance(item, str) for item in keywords):
                 raise ValueError("Preset keywords must be a list of text values.")
@@ -1956,6 +2164,7 @@ class MegaSensitiveHunterApp:
         self.start_btn.config(state="disabled")
         self.pause_btn.config(state="normal", text="Pause Scan")
         self.stop_btn.config(state="normal")
+        self.start_scan_pulse()
         self.status_message_var.set("Discovering files to scan...")
         scan_config = self.build_scan_config(is_mega, mega_path)
         coordinator = threading.Thread(
@@ -2091,6 +2300,7 @@ class MegaSensitiveHunterApp:
                     _, error = msg
                     self.scan_in_progress = False
                     self.scan_is_paused = False
+                    self.stop_scan_indicator()
                     self.start_btn.config(state="normal")
                     self.pause_btn.config(state="disabled", text="Pause Scan")
                     self.stop_btn.config(state="disabled")
@@ -2100,6 +2310,7 @@ class MegaSensitiveHunterApp:
                     _, final_results, total_files, elapsed, was_stopped = msg
                     self.scan_in_progress = False
                     self.scan_is_paused = False
+                    self.stop_scan_indicator()
                     self.start_btn.config(state="normal")
                     self.pause_btn.config(state="disabled", text="Pause Scan")
                     self.stop_btn.config(state="disabled")
@@ -2174,6 +2385,11 @@ class MegaSensitiveHunterApp:
             reverse=self.sort_reverse
         )
         self.displayed_results = filtered
+        counts = severity_counts(self.all_file_results, med_high_only, team_mode)
+        self.summary_var.set(
+            f"Visible findings: {counts['CRITICAL']} critical | {counts['HIGH']} high | "
+            f"{counts['MEDIUM']} medium | {counts['LOW']} low"
+        )
         for row in self.tree.get_children():
             self.tree.delete(row)
         restored_iid = None
@@ -2431,6 +2647,7 @@ class MegaSensitiveHunterApp:
             self.show_error("Export Error", error)
 
     def handle_window_close(self) -> None:
+        self.cancel_scan_pulse()
         self.stop_scan_event.set()
         self.pause_scan_event.set()
         self.scan_in_progress = False
