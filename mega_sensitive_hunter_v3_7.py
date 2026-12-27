@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 
-MEGA & LOCAL SENSITIVE DATA HUNTER v3.6 (mega_sensitive_hunter_v3_6.py)
+MEGA & LOCAL SENSITIVE DATA HUNTER v3.7 (mega_sensitive_hunter_v3_7.py)
 
 What this program does (in plain language):
 This script helps you find passwords, API keys, and personal information
@@ -26,7 +26,7 @@ Matches are color-highlighted in the preview: red = Critical, orange = High, yel
 
 Quick start (about 30 seconds):
     1. Install Python 3 and Tkinter (setup steps below).
-    2. Run: python3 mega_sensitive_hunter_v3_6.py
+    2. Run: python3 mega_sensitive_hunter_v3_7.py
     3. Click "Browse Folder/File..." to choose a folder, then "Start Scan".
     You will see: settings and toggles at the top, a list of files with
     matches on the left, and a preview on the right. Sensitive values are
@@ -38,16 +38,17 @@ defaults are safe, so you can simply run it.
 
 Checkpoint and resume (Toggle 18):
     When enabled, results and progress are saved every 5 minutes and after
-    each completed top-level folder. The checkpoint is stored at
-    ~/.mega_sensitive_hunter_checkpoint.json. Click "Resume Scan" after a
-    crash to skip completed folders and files; only unfinished work is retried.
+    each completed top-level folder. Checkpoint files are stored in your
+    home folder with root and settings identifiers. A fresh scan asks before
+    replacing an existing checkpoint. Click "Resume Scan" after a crash to
+    skip completed folders and files; only unfinished work is retried.
     Redaction ON saves redacted findings. Redaction OFF saves raw findings
     with owner-only file permissions.
 
 One-time setup on Ubuntu:
     sudo apt update && sudo apt install -y python3-tk
-    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_6.py
-    /home/developer/Documents/mega_sensitive_hunter_v3_6.py
+    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_7.py
+    /home/developer/Documents/mega_sensitive_hunter_v3_7.py
 
 """
 
@@ -94,7 +95,8 @@ MAX_PREVIEW_LINE_CHARACTERS = 400
 # Where saved keyword presets are stored in your home folder
 PRESET_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_presets.json"
 FILTER_PRESET_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_filter_presets.json"
-CHECKPOINT_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_checkpoint.json"
+DEFAULT_CHECKPOINT_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_checkpoint.json"
+CHECKPOINT_SAVE_FILE = DEFAULT_CHECKPOINT_SAVE_FILE
 CHECKPOINT_INTERVAL_SECONDS = 300
 
 # Minimum Shannon entropy for a random-looking token to be flagged
@@ -215,6 +217,9 @@ START_WITH_BLUE_TEAM = False
 # False = No  / OFF (Allows the optional subtle scan-status pulse)
 START_WITH_REDUCED_MOTION = True
 
+# TOGGLE 18 - Save results and folder progress for crash recovery?
+# True  = Yes / ON  (Writes an atomic checkpoint every 5 minutes and after each folder)
+# False = No  / OFF (Uses the normal scan without checkpoint and resume)
 START_WITH_CHECKPOINT_ON = True
 
 # ---------- END OF FEATURE TOGGLE ZONE ----------
@@ -228,6 +233,7 @@ DEFAULT_CUSTOM_KEYWORDS = [
     "<GUID>", "<RID>", "<Interface-GUID>", "<Profile-GUID>", ".xml"
 ]
 
+# Exact file and folder names to include even when extension filters would skip them.
 TARGET_FILE_NAMES = {
     "PROTECT", "NGC", "Credentials", "Login Data", "Local State",
     "key4.db", ".ssh", "gnupg", ".gnupg", "id_rsa",
@@ -725,6 +731,19 @@ def checkpoint_path_key(path: Path) -> str:
     return str(path.expanduser().resolve())
 
 
+def checkpoint_path_for_scan(root_path: Path, configured_path: Path, fingerprint: str) -> Path:
+    """Returns a root/settings-specific default checkpoint path."""
+    if configured_path != DEFAULT_CHECKPOINT_SAVE_FILE:
+        return configured_path
+    root_hash = hashlib.sha256(
+        str(root_path.expanduser().resolve()).encode("utf-8")
+    ).hexdigest()[:12]
+    settings_hash = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:12]
+    return configured_path.with_name(
+        f"{configured_path.stem}_{root_hash}_{settings_hash}{configured_path.suffix}"
+    )
+
+
 def checkpoint_folder_key(file_path: Path, root_folder: Path) -> str:
     """Returns the top-level folder batch containing a file."""
     if file_path == root_folder or root_folder.is_file():
@@ -736,6 +755,23 @@ def checkpoint_folder_key(file_path: Path, root_folder: Path) -> str:
     if len(relative.parts) <= 1:
         return "."
     return relative.parts[0]
+
+
+def checkpoint_folder_groups(
+    candidate_files: Sequence[Path], root_folder: Path
+) -> Dict[str, List[Path]]:
+    """Groups candidate files by their top-level scan folder."""
+    groups: Dict[str, List[Path]] = {}
+    for file_path in candidate_files:
+        groups.setdefault(checkpoint_folder_key(file_path, root_folder), []).append(file_path)
+    return groups
+
+
+def checkpoint_ordered_folder_keys(groups: Dict[str, List[Path]]) -> List[str]:
+    """Returns root files first, followed by sorted top-level folders."""
+    return (["."] if "." in groups else []) + sorted(
+        key for key in groups if key != "."
+    )
 
 
 def checkpoint_fingerprint(config: dict) -> str:
@@ -875,6 +911,24 @@ def finding_from_checkpoint(data: dict) -> MatchFinding:
     return finding
 
 
+def checkpoint_is_redacted(summary: FileScanSummary) -> bool:
+    """Returns True only when checkpoint findings have valid redaction markers."""
+    if not getattr(summary, "checkpoint_redacted", False):
+        return False
+    for finding in summary.findings:
+        if finding.raw_secret != "[REDACTED]":
+            return False
+        line_text = finding.full_line_text
+        start = max(0, min(finding.line_start_col, len(line_text)))
+        end = max(start, min(finding.line_end_col, len(line_text)))
+        if end <= start:
+            return False
+        span_text = line_text[start:end]
+        if not (span_text.startswith("[REDACTED") and span_text.endswith("]")):
+            return False
+    return True
+
+
 def summary_from_checkpoint(data: dict) -> FileScanSummary:
     """Validates and restores one checkpointed file summary."""
     if not isinstance(data, dict):
@@ -891,7 +945,7 @@ def summary_from_checkpoint(data: dict) -> FileScanSummary:
     findings_data = data.get("findings", [])
     if not isinstance(findings_data, list):
         raise ValueError("Checkpoint result findings must be a list.")
-    return FileScanSummary(
+    summary = FileScanSummary(
         file_path=data["file_path"],
         size_bytes=data.get("size_bytes", 0),
         findings=[finding_from_checkpoint(item) for item in findings_data],
@@ -899,6 +953,9 @@ def summary_from_checkpoint(data: dict) -> FileScanSummary:
         skip_reason=data.get("skip_reason", ""),
         checkpoint_redacted=data.get("checkpoint_redacted", False),
     )
+    if summary.checkpoint_redacted and not checkpoint_is_redacted(summary):
+        raise ValueError("Checkpoint marked redacted but contains unredacted findings.")
+    return summary
 
 
 def make_checkpoint_payload(
@@ -1645,7 +1702,7 @@ class MegaSensitiveHunterApp:
 
     def __init__(self, root: tk.Tk, startup_folder: str) -> None:
         self.root = root
-        self.root.title("MEGA & Local Sensitive Data Hunter v3.6 — Ubuntu Scanner")
+        self.root.title("MEGA & Local Sensitive Data Hunter v3.7 — Ubuntu Scanner")
         self.root.geometry("1340x1000")
         self.root.minsize(1200, 800)
         # Threading & scan state
@@ -2306,7 +2363,7 @@ class MegaSensitiveHunterApp:
             "[Desktop Entry]\n"
             "Version=1.0\n"
             "Type=Application\n"
-            "Name=MEGA & Local Data Hunter v3.6\n"
+            "Name=MEGA & Local Data Hunter v3.7\n"
             "Comment=Scan MEGA storage or local drives for passwords, keys, usernames, and PII\n"
             f'Exec=/usr/bin/env python3 "{script_path}"\n'
             "Icon=system-search\n"
@@ -2345,7 +2402,7 @@ class MegaSensitiveHunterApp:
             messagebox.showinfo(
                 "Desktop Shortcut Created",
                 "Launcher created at:\n" + "\n".join(created) +
-                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.6' on your Desktop "
+                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.7' on your Desktop "
                 "or open it from your Ubuntu Applications menu without opening a terminal."
             )
             self.status_message_var.set("Desktop shortcut created successfully.")
@@ -2504,9 +2561,21 @@ class MegaSensitiveHunterApp:
             "redact_on": redact_var.get() if redact_var is not None else START_WITH_REDACTION_ON,
         }
 
+    def confirm_checkpoint_overwrite(self, checkpoint_path: Path) -> bool:
+        """Asks before a fresh scan replaces an existing checkpoint."""
+        if not checkpoint_path.exists():
+            return True
+        return bool(messagebox.askyesno(
+            "Checkpoint Already Exists",
+            f"A checkpoint already exists at {checkpoint_path}.\n"
+            "Start a new scan and replace it?"
+        ))
+
     def load_resume_checkpoint(self, root_path: Path, config: dict) -> Optional[dict]:
         """Loads a matching checkpoint or explains why resume cannot start."""
-        checkpoint_path = Path(config["checkpoint_path"])
+        checkpoint_path = checkpoint_path_for_scan(
+            root_path, Path(config["checkpoint_path"]), checkpoint_fingerprint(config)
+        )
         if not checkpoint_path.exists():
             messagebox.showinfo(
                 "No Checkpoint Found",
@@ -2534,6 +2603,14 @@ class MegaSensitiveHunterApp:
         if not self.validate_scan_target(root_path, is_mega, mega_path):
             return
         scan_config = self.build_scan_config(is_mega, mega_path)
+        scan_config["checkpoint_path"] = checkpoint_path_for_scan(
+            root_path, Path(scan_config["checkpoint_path"]), checkpoint_fingerprint(scan_config)
+        )
+        if (
+            not resume and scan_config["checkpoint_enabled"]
+            and not self.confirm_checkpoint_overwrite(Path(scan_config["checkpoint_path"]))
+        ):
+            return
         resume_data = None
         if resume:
             scan_config["checkpoint_enabled"] = True
@@ -2688,10 +2765,12 @@ class MegaSensitiveHunterApp:
         """Scans top-level folders sequentially with resumable checkpoints."""
         start_time = time.time()
         resume_data = config.get("resume_data") or {}
-        checkpoint_path = Path(config.get("checkpoint_path", CHECKPOINT_SAVE_FILE))
+        fingerprint = checkpoint_fingerprint(config)
+        checkpoint_path = checkpoint_path_for_scan(
+            root_path, Path(config.get("checkpoint_path", CHECKPOINT_SAVE_FILE)), fingerprint
+        )
         checkpoint_interval = max(0, int(config.get("checkpoint_interval", CHECKPOINT_INTERVAL_SECONDS)))
         redact_on = bool(config.get("redact_on", True))
-        fingerprint = checkpoint_fingerprint(config)
         if "mega_mode" in config:
             mega_mode = config["mega_mode"]
         else:
@@ -2726,9 +2805,7 @@ class MegaSensitiveHunterApp:
             or checkpoint_folder_key(file_path, root_path) in completed_folders
         )
         matched_counter = sum(1 for summary in results if summary.findings)
-        groups: Dict[str, List[Path]] = {}
-        for file_path in candidate_files:
-            groups.setdefault(checkpoint_folder_key(file_path, root_path), []).append(file_path)
+        groups = checkpoint_folder_groups(candidate_files, root_path)
 
         def save_checkpoint(force: bool = False, complete: bool = False) -> None:
             nonlocal last_checkpoint
@@ -2817,9 +2894,7 @@ class MegaSensitiveHunterApp:
             ))
             return
         compiled_rules = compile_all_rules(config["ignore_case"])
-        ordered_keys = (["."] if "." in groups else []) + sorted(
-            key for key in groups if key != "."
-        )
+        ordered_keys = checkpoint_ordered_folder_keys(groups)
         for folder_key in ordered_keys:
             if self.stop_scan_event.is_set():
                 break
@@ -3034,7 +3109,7 @@ class MegaSensitiveHunterApp:
         for line_num in sorted(by_line):
             line_hits = by_line[line_num]
             raw_line = line_hits[0].full_line_text
-            if getattr(summary, "checkpoint_redacted", False):
+            if checkpoint_is_redacted(summary):
                 display_line = raw_line
                 spans = []
                 seen_spans = set()
