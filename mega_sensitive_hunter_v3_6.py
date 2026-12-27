@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 
-MEGA & LOCAL SENSITIVE DATA HUNTER v3.5 (mega_sensitive_hunter_v3_5.py)
+MEGA & LOCAL SENSITIVE DATA HUNTER v3.6 (mega_sensitive_hunter_v3_6.py)
 
 What this program does (in plain language):
 This script helps you find passwords, API keys, and personal information
@@ -26,7 +26,7 @@ Matches are color-highlighted in the preview: red = Critical, orange = High, yel
 
 Quick start (about 30 seconds):
     1. Install Python 3 and Tkinter (setup steps below).
-    2. Run: python3 mega_sensitive_hunter_v3_5.py
+    2. Run: python3 mega_sensitive_hunter_v3_6.py
     3. Click "Browse Folder/File..." to choose a folder, then "Start Scan".
     You will see: settings and toggles at the top, a list of files with
     matches on the left, and a preview on the right. Sensitive values are
@@ -36,16 +36,25 @@ Who it is for: anyone who wants to find and protect sensitive data in their
 own files. All advanced options live in the FEATURE TOGGLE ZONE below; the
 defaults are safe, so you can simply run it.
 
+Checkpoint and resume (Toggle 18):
+    When enabled, results and progress are saved every 5 minutes and after
+    each completed top-level folder. The checkpoint is stored at
+    ~/.mega_sensitive_hunter_checkpoint.json. Click "Resume Scan" after a
+    crash to skip completed folders and files; only unfinished work is retried.
+    Redaction ON saves redacted findings. Redaction OFF saves raw findings
+    with owner-only file permissions.
+
 One-time setup on Ubuntu:
     sudo apt update && sudo apt install -y python3-tk
-    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_5.py
-    /home/developer/Documents/mega_sensitive_hunter_v3_5.py
+    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_6.py
+    /home/developer/Documents/mega_sensitive_hunter_v3_6.py
 
 """
 
 from __future__ import annotations
 
 import bisect
+import hashlib
 import json
 import math
 import os
@@ -62,7 +71,7 @@ try:
     from Registry import Registry
 except ImportError:
     Registry = None
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -85,6 +94,8 @@ MAX_PREVIEW_LINE_CHARACTERS = 400
 # Where saved keyword presets are stored in your home folder
 PRESET_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_presets.json"
 FILTER_PRESET_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_filter_presets.json"
+CHECKPOINT_SAVE_FILE = Path.home() / ".mega_sensitive_hunter_checkpoint.json"
+CHECKPOINT_INTERVAL_SECONDS = 300
 
 # Minimum Shannon entropy for a random-looking token to be flagged
 ENTROPY_THRESHOLD = 4.5
@@ -203,6 +214,8 @@ START_WITH_BLUE_TEAM = False
 # True  = Yes / ON  (Uses static scan status text and disables the optional pulse)
 # False = No  / OFF (Allows the optional subtle scan-status pulse)
 START_WITH_REDUCED_MOTION = True
+
+START_WITH_CHECKPOINT_ON = True
 
 # ---------- END OF FEATURE TOGGLE ZONE ----------
 
@@ -534,6 +547,7 @@ class FileScanSummary:
     findings: List[MatchFinding] = field(default_factory=list)
     skipped: bool = False
     skip_reason: str = ""
+    checkpoint_redacted: bool = False
 
     def filtered_findings(self, med_high_only: bool, team_mode: str = "") -> List[MatchFinding]:
         """Returns findings visible under the active probability and team filters."""
@@ -689,6 +703,7 @@ def write_json_atomic(path: Path, data: dict) -> None:
     temporary_path = path.with_name(f".{path.name}.tmp")
     try:
         temporary_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.chmod(temporary_path, 0o600)
         os.replace(temporary_path, path)
     finally:
         try:
@@ -703,6 +718,233 @@ def read_json_object(path: Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object.")
     return data
+
+
+def checkpoint_path_key(path: Path) -> str:
+    """Returns a stable absolute key for checkpoint file tracking."""
+    return str(path.expanduser().resolve())
+
+
+def checkpoint_folder_key(file_path: Path, root_folder: Path) -> str:
+    """Returns the top-level folder batch containing a file."""
+    if file_path == root_folder or root_folder.is_file():
+        return "."
+    try:
+        relative = file_path.relative_to(root_folder)
+    except ValueError:
+        return "."
+    if len(relative.parts) <= 1:
+        return "."
+    return relative.parts[0]
+
+
+def checkpoint_fingerprint(config: dict) -> str:
+    """Hashes the scan settings that must match when resuming."""
+    keys = (
+        "keywords", "extensions", "auto_detect", "ignore_case", "random_tokens",
+        "parallel", "skip_symlinks", "skip_excluded", "exclude_mega_mount",
+        "mega_mode", "mega_mount_path", "include_hives", "registry_scan",
+        "raw_hive_scan", "include_hidden",
+    )
+    normalized = {}
+    for key in keys:
+        value = config.get(key)
+        if isinstance(value, Path):
+            value = str(value)
+        elif isinstance(value, set):
+            value = sorted(value)
+        elif isinstance(value, tuple):
+            value = list(value)
+        normalized[key] = value
+    encoded = json.dumps(normalized, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def redact_line_checkpoint_mapping(
+    line_text: str, line_findings: Sequence[MatchFinding]
+) -> Tuple[str, Dict[int, Tuple[int, int]]]:
+    """Redacts a line and maps each original finding to its display span."""
+    intervals = []
+    for index, finding in enumerate(line_findings):
+        start = max(0, min(finding.line_start_col, len(line_text)))
+        end = max(start, min(finding.line_end_col, len(line_text)))
+        if end <= start:
+            continue
+        if "Email" in finding.rule_name:
+            label = "[REDACTED EMAIL]"
+        elif "Card" in finding.rule_name or "SSN" in finding.rule_name:
+            label = "[REDACTED PII]"
+        elif "Keyword" in finding.rule_name:
+            label = "[REDACTED KEYWORD]"
+        else:
+            label = "[REDACTED SECRET]"
+        intervals.append((start, end, index, label))
+    intervals.sort(key=lambda item: (item[0], -item[1]))
+    groups = []
+    for start, end, index, label in intervals:
+        if groups and start <= groups[-1]["end"]:
+            group = groups[-1]
+            group["end"] = max(group["end"], end)
+            group["indices"].append(index)
+            group["labels"].add(label)
+        else:
+            groups.append({
+                "start": start, "end": end, "indices": [index], "labels": {label}
+            })
+    parts = []
+    mapping: Dict[int, Tuple[int, int]] = {}
+    cursor = 0
+    display_length = 0
+    for group in groups:
+        start = group["start"]
+        end = group["end"]
+        parts.append(line_text[cursor:start])
+        display_length += start - cursor
+        labels = group["labels"]
+        label = next(iter(labels)) if len(labels) == 1 else "[REDACTED SENSITIVE]"
+        parts.append(label)
+        span = (display_length, display_length + len(label))
+        for index in group["indices"]:
+            mapping[index] = span
+        display_length += len(label)
+        cursor = end
+    parts.append(line_text[cursor:])
+    return "".join(parts), mapping
+
+
+def summary_to_checkpoint(summary: FileScanSummary, redact_on: bool) -> dict:
+    """Serializes one result, redacting saved content when requested."""
+    checkpoint_redacted = redact_on or summary.checkpoint_redacted
+    findings_data = []
+    if checkpoint_redacted and not summary.checkpoint_redacted:
+        by_line: Dict[int, List[Tuple[int, MatchFinding]]] = {}
+        for index, finding in enumerate(summary.findings):
+            by_line.setdefault(finding.line_number, []).append((index, finding))
+        display_lines = {}
+        span_mappings = {}
+        for line_number, items in by_line.items():
+            raw_line = items[0][1].full_line_text
+            display_line, local_mapping = redact_line_checkpoint_mapping(
+                raw_line, [finding for _, finding in items]
+            )
+            display_lines[line_number] = display_line
+            span_mappings[line_number] = {
+                original_index: local_mapping[local_index]
+                for local_index, (original_index, _) in enumerate(items)
+                if local_index in local_mapping
+            }
+        for index, finding in enumerate(summary.findings):
+            finding_data = asdict(finding)
+            finding_data["raw_secret"] = "[REDACTED]"
+            finding_data["full_line_text"] = display_lines[finding.line_number]
+            start, end = span_mappings[finding.line_number].get(index, (0, 0))
+            finding_data["line_start_col"] = start
+            finding_data["line_end_col"] = end
+            findings_data.append(finding_data)
+    else:
+        findings_data = [asdict(finding) for finding in summary.findings]
+    return {
+        "file_path": summary.file_path,
+        "size_bytes": summary.size_bytes,
+        "findings": findings_data,
+        "skipped": summary.skipped,
+        "skip_reason": summary.skip_reason,
+        "checkpoint_redacted": checkpoint_redacted,
+    }
+
+
+def finding_from_checkpoint(data: dict) -> MatchFinding:
+    """Validates and restores one checkpointed finding."""
+    if not isinstance(data, dict):
+        raise ValueError("Checkpoint finding must be an object.")
+    string_fields = (
+        "file_path", "rule_name", "probability", "raw_secret", "full_line_text"
+    )
+    integer_fields = ("line_number", "line_start_col", "line_end_col", "global_start", "global_end")
+    for field_name in string_fields:
+        if not isinstance(data.get(field_name), str):
+            raise ValueError(f"Checkpoint finding field '{field_name}' must be text.")
+    for field_name in integer_fields:
+        if type(data.get(field_name)) is not int:
+            raise ValueError(f"Checkpoint finding field '{field_name}' must be an integer.")
+    finding = MatchFinding(**{field_name: data[field_name] for field_name in string_fields + integer_fields})
+    if finding.line_number < 1 or finding.line_start_col < 0 or finding.line_end_col < 0:
+        raise ValueError("Checkpoint finding contains invalid positions.")
+    if finding.probability not in PROBABILITY_RANK:
+        raise ValueError("Checkpoint finding contains an invalid probability.")
+    return finding
+
+
+def summary_from_checkpoint(data: dict) -> FileScanSummary:
+    """Validates and restores one checkpointed file summary."""
+    if not isinstance(data, dict):
+        raise ValueError("Checkpoint result must be an object.")
+    if not isinstance(data.get("file_path"), str):
+        raise ValueError("Checkpoint result file_path must be text.")
+    if type(data.get("size_bytes", 0)) is not int or data.get("size_bytes", 0) < 0:
+        raise ValueError("Checkpoint result size_bytes must be a non-negative integer.")
+    for field_name in ("skipped", "checkpoint_redacted"):
+        if not isinstance(data.get(field_name, False), bool):
+            raise ValueError(f"Checkpoint result field '{field_name}' must be true or false.")
+    if not isinstance(data.get("skip_reason", ""), str):
+        raise ValueError("Checkpoint result skip_reason must be text.")
+    findings_data = data.get("findings", [])
+    if not isinstance(findings_data, list):
+        raise ValueError("Checkpoint result findings must be a list.")
+    return FileScanSummary(
+        file_path=data["file_path"],
+        size_bytes=data.get("size_bytes", 0),
+        findings=[finding_from_checkpoint(item) for item in findings_data],
+        skipped=data.get("skipped", False),
+        skip_reason=data.get("skip_reason", ""),
+        checkpoint_redacted=data.get("checkpoint_redacted", False),
+    )
+
+
+def make_checkpoint_payload(
+    root_path: Path, fingerprint: str, completed_folders: set, completed_files: set,
+    results: Sequence[FileScanSummary], redact_on: bool, complete: bool
+) -> dict:
+    """Builds the JSON-serializable checkpoint payload."""
+    return {
+        "version": 1,
+        "root": str(root_path.expanduser().resolve()),
+        "fingerprint": fingerprint,
+        "completed_folders": sorted(completed_folders),
+        "completed_files": sorted(completed_files),
+        "results": [summary_to_checkpoint(summary, redact_on) for summary in results],
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "complete": complete,
+    }
+
+
+def read_checkpoint(path: Path, root_path: Path, fingerprint: str) -> dict:
+    """Reads and validates a checkpoint for the same root and settings."""
+    data = read_json_object(path)
+    if data.get("version") != 1:
+        raise ValueError("Unsupported checkpoint version.")
+    if data.get("root") != str(root_path.expanduser().resolve()):
+        raise ValueError("This checkpoint belongs to a different scan folder.")
+    if data.get("fingerprint") != fingerprint:
+        raise ValueError("Scan settings changed. Start a new scan or use the original settings.")
+    for field_name in ("completed_folders", "completed_files"):
+        value = data.get(field_name, [])
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f"Checkpoint field '{field_name}' must be a list of paths.")
+    results_data = data.get("results", [])
+    if not isinstance(results_data, list):
+        raise ValueError("Checkpoint results must be a list.")
+    complete = data.get("complete", False)
+    if not isinstance(complete, bool):
+        raise ValueError("Checkpoint complete field must be true or false.")
+    return {
+        "results": [summary_from_checkpoint(item) for item in results_data],
+        "completed_folders": set(data.get("completed_folders", [])),
+        "completed_files": {
+            checkpoint_path_key(Path(item)) for item in data.get("completed_files", [])
+        },
+        "complete": complete,
+    }
 
 
 def normalize_filter_preset(data: dict) -> dict:
@@ -1403,7 +1645,7 @@ class MegaSensitiveHunterApp:
 
     def __init__(self, root: tk.Tk, startup_folder: str) -> None:
         self.root = root
-        self.root.title("MEGA & Local Sensitive Data Hunter v3.5 — Ubuntu Scanner")
+        self.root.title("MEGA & Local Sensitive Data Hunter v3.6 — Ubuntu Scanner")
         self.root.geometry("1340x1000")
         self.root.minsize(1200, 800)
         # Threading & scan state
@@ -1424,6 +1666,7 @@ class MegaSensitiveHunterApp:
         self.sort_reverse = True
         self.scan_pulse_job: Optional[str] = None
         self.scan_pulse_tick = 0
+        self.checkpoint_error_reported = False
         # --- ALL FEATURE TOGGLES BOUND TO LIVE UI VARIABLES ---
         self.mega_mode_var = tk.BooleanVar(value=START_IN_MEGA_MODE)
         self.redact_on_var = tk.BooleanVar(value=START_WITH_REDACTION_ON)
@@ -1443,6 +1686,7 @@ class MegaSensitiveHunterApp:
         self.red_team_var = tk.BooleanVar(value=START_WITH_RED_TEAM)
         self.blue_team_var = tk.BooleanVar(value=START_WITH_BLUE_TEAM)
         self.reduced_motion_var = tk.BooleanVar(value=START_WITH_REDUCED_MOTION)
+        self.checkpoint_var = tk.BooleanVar(value=START_WITH_CHECKPOINT_ON)
         # Determine initial folder based on Toggle 0 (MEGA vs Local Mode)
         default_dir = startup_folder if startup_folder else (
             MEGA_MOUNT_FOLDER if START_IN_MEGA_MODE else LOCAL_DRIVE_ROOT_FOLDER
@@ -1587,6 +1831,7 @@ class MegaSensitiveHunterApp:
             ("15. Red Team (All Findings)", self.red_team_var, self.on_red_team_toggle),
             ("16. Blue Team (Medium/High Only)", self.blue_team_var, self.on_blue_team_toggle),
             ("17. Reduced Motion (No Pulse)", self.reduced_motion_var, self.on_reduced_motion_toggle),
+            ("18. Automatic Checkpoint & Folder Resume", self.checkpoint_var, None),
         ]
         toggle_groups = [
             ("Detection & Results", toggle_entries[0:5]),
@@ -1595,6 +1840,7 @@ class MegaSensitiveHunterApp:
             ("Advanced Scanning", toggle_entries[11:14]),
             ("Team Modes", toggle_entries[14:16]),
             ("Accessibility", toggle_entries[16:17]),
+            ("Recovery", toggle_entries[17:18]),
         ]
         for title, entries in toggle_groups:
             self.make_toggle_section(title, entries)
@@ -1715,6 +1961,12 @@ class MegaSensitiveHunterApp:
         )
         self.start_btn.pack(side="left")
         self.register_widget(self.start_btn, "scan_btn")
+        self.resume_btn = tk.Button(
+            bar, text="Resume Scan", command=lambda: self.start_scan(resume=True),
+            font=("TkDefaultFont", 10, "bold"), padx=12, pady=4
+        )
+        self.resume_btn.pack(side="left", padx=(8, 0))
+        self.register_widget(self.resume_btn, "btn")
         self.pause_btn = tk.Button(
             bar, text="Pause Scan", command=self.toggle_pause_scan,
             font=("TkDefaultFont", 10, "bold"), fg="white", padx=12, pady=4,
@@ -2054,7 +2306,7 @@ class MegaSensitiveHunterApp:
             "[Desktop Entry]\n"
             "Version=1.0\n"
             "Type=Application\n"
-            "Name=MEGA & Local Data Hunter v3.5\n"
+            "Name=MEGA & Local Data Hunter v3.6\n"
             "Comment=Scan MEGA storage or local drives for passwords, keys, usernames, and PII\n"
             f'Exec=/usr/bin/env python3 "{script_path}"\n'
             "Icon=system-search\n"
@@ -2093,7 +2345,7 @@ class MegaSensitiveHunterApp:
             messagebox.showinfo(
                 "Desktop Shortcut Created",
                 "Launcher created at:\n" + "\n".join(created) +
-                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.5' on your Desktop "
+                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.6' on your Desktop "
                 "or open it from your Ubuntu Applications menu without opening a terminal."
             )
             self.status_message_var.set("Desktop shortcut created successfully.")
@@ -2226,6 +2478,8 @@ class MegaSensitiveHunterApp:
 
     def build_scan_config(self, is_mega: bool, mega_path: Path) -> dict:
         """Builds the immutable settings dictionary used by the scan worker."""
+        checkpoint_var = getattr(self, "checkpoint_var", None)
+        redact_var = getattr(self, "redact_on_var", None)
         return {
             "keywords": parse_comma_separated_keywords(self.keywords_var.get()),
             "extensions": parse_extension_filter_box(self.extensions_var.get()),
@@ -2242,37 +2496,69 @@ class MegaSensitiveHunterApp:
             "registry_scan": self.registry_scan_var.get(),
             "raw_hive_scan": self.raw_hive_scan_var.get(),
             "include_hidden": self.hidden_files_var.get(),
+            "checkpoint_enabled": (
+                checkpoint_var.get() if checkpoint_var is not None else START_WITH_CHECKPOINT_ON
+            ),
+            "checkpoint_interval": CHECKPOINT_INTERVAL_SECONDS,
+            "checkpoint_path": CHECKPOINT_SAVE_FILE,
+            "redact_on": redact_var.get() if redact_var is not None else START_WITH_REDACTION_ON,
         }
 
-    def start_scan(self) -> None:
+    def load_resume_checkpoint(self, root_path: Path, config: dict) -> Optional[dict]:
+        """Loads a matching checkpoint or explains why resume cannot start."""
+        checkpoint_path = Path(config["checkpoint_path"])
+        if not checkpoint_path.exists():
+            messagebox.showinfo(
+                "No Checkpoint Found",
+                f"No checkpoint was found at {checkpoint_path}.\nStart a new scan first."
+            )
+            return None
+        try:
+            return read_checkpoint(
+                checkpoint_path, root_path, checkpoint_fingerprint(config)
+            )
+        except (OSError, ValueError, TypeError) as error:
+            self.show_error("Resume Error", error)
+            return None
+
+    def start_scan(self, resume: bool = False) -> None:
         if self.scan_in_progress:
             return
         folder_str = self.folder_var.get().strip()
         if not folder_str:
             messagebox.showwarning("No Target Selected", "Please select a folder or file to scan first.")
             return
-        root_path = Path(folder_str).expanduser()
+        root_path = Path(folder_str).expanduser().resolve()
         mega_path = Path(MEGA_MOUNT_FOLDER).expanduser()
         is_mega = self.mega_mode_var.get()
         if not self.validate_scan_target(root_path, is_mega, mega_path):
             return
+        scan_config = self.build_scan_config(is_mega, mega_path)
+        resume_data = None
+        if resume:
+            scan_config["checkpoint_enabled"] = True
+            resume_data = self.load_resume_checkpoint(root_path, scan_config)
+            if resume_data is None:
+                return
+        scan_config["resume_data"] = resume_data
         self.stop_scan_event.clear()
         self.pause_scan_event.set()
         self.scan_in_progress = True
         self.scan_is_paused = False
-        self.all_file_results.clear()
-        self.displayed_results.clear()
+        self.checkpoint_error_reported = False
+        self.all_file_results = list(resume_data["results"]) if resume_data else []
+        self.displayed_results = []
         self.currently_selected_file = None
         self.progress_percent_var.set(0.0)
-        for row in self.tree.get_children():
-            self.tree.delete(row)
-        self.clear_preview_box()
+        self.refresh_filtered_file_list(keep_selection=False)
         self.start_btn.config(state="disabled")
+        self.resume_btn.config(state="disabled")
         self.pause_btn.config(state="normal", text="Pause Scan")
         self.stop_btn.config(state="normal")
         self.start_scan_pulse()
-        self.status_message_var.set("Discovering files to scan...")
-        scan_config = self.build_scan_config(is_mega, mega_path)
+        self.status_message_var.set(
+            "Resuming saved checkpoint..." if resume else "Discovering files to scan..."
+        )
         coordinator = threading.Thread(
             target=self.background_scan_coordinator,
             args=(root_path, scan_config),
@@ -2311,6 +2597,9 @@ class MegaSensitiveHunterApp:
             self.ui_queue.put(("error", error))
 
     def _background_scan_coordinator(self, root_path: Path, config: dict) -> None:
+        if config.get("checkpoint_enabled"):
+            self._background_scan_coordinator_checkpoint(root_path, config)
+            return
         start_time = time.time()
         if "mega_mode" in config:
             mega_mode = config["mega_mode"]
@@ -2395,6 +2684,169 @@ class MegaSensitiveHunterApp:
         elapsed = time.time() - start_time
         self.ui_queue.put(("finished", results, total_files, elapsed, self.stop_scan_event.is_set()))
 
+    def _background_scan_coordinator_checkpoint(self, root_path: Path, config: dict) -> None:
+        """Scans top-level folders sequentially with resumable checkpoints."""
+        start_time = time.time()
+        resume_data = config.get("resume_data") or {}
+        checkpoint_path = Path(config.get("checkpoint_path", CHECKPOINT_SAVE_FILE))
+        checkpoint_interval = max(0, int(config.get("checkpoint_interval", CHECKPOINT_INTERVAL_SECONDS)))
+        redact_on = bool(config.get("redact_on", True))
+        fingerprint = checkpoint_fingerprint(config)
+        if "mega_mode" in config:
+            mega_mode = config["mega_mode"]
+        else:
+            mega_mode = (
+                not config["exclude_mega_mount"]
+                and is_path_inside_folder(root_path, config["mega_mount_path"])
+            )
+        scope_root = config["mega_mount_path"] if mega_mode else None
+        candidate_files = gather_candidate_files(
+            root_path,
+            config["extensions"],
+            config["skip_symlinks"],
+            config["skip_excluded"],
+            config["exclude_mega_mount"],
+            config["mega_mount_path"],
+            self.stop_scan_event,
+            config["include_hives"],
+            config["include_hidden"],
+            config["keywords"],
+            scope_root=scope_root
+        )
+        total_files = len(candidate_files)
+        results: List[FileScanSummary] = list(resume_data.get("results", []))
+        completed_files = set(resume_data.get("completed_files", set()))
+        completed_folders = set(resume_data.get("completed_folders", set()))
+        state_lock = threading.Lock()
+        checkpoint_lock = threading.Lock()
+        last_checkpoint = time.time()
+        scanned_counter = sum(
+            1 for file_path in candidate_files
+            if checkpoint_path_key(file_path) in completed_files
+            or checkpoint_folder_key(file_path, root_path) in completed_folders
+        )
+        matched_counter = sum(1 for summary in results if summary.findings)
+        groups: Dict[str, List[Path]] = {}
+        for file_path in candidate_files:
+            groups.setdefault(checkpoint_folder_key(file_path, root_path), []).append(file_path)
+
+        def save_checkpoint(force: bool = False, complete: bool = False) -> None:
+            nonlocal last_checkpoint
+            with checkpoint_lock:
+                try:
+                    with state_lock:
+                        if not force and time.time() - last_checkpoint < checkpoint_interval:
+                            return
+                        payload = make_checkpoint_payload(
+                            root_path, fingerprint, completed_folders, completed_files,
+                            results, redact_on, complete
+                        )
+                        last_checkpoint = time.time()
+                    write_json_atomic(checkpoint_path, payload)
+                except Exception as error:
+                    self.ui_queue.put(("checkpoint_error", error))
+
+        def scan_batch(batch_files: List[Path]) -> bool:
+            nonlocal scanned_counter, matched_counter
+            work_queue: "queue.Queue[Path]" = queue.Queue()
+            for file_path in batch_files:
+                work_queue.put(file_path)
+
+            def worker_loop() -> None:
+                nonlocal scanned_counter, matched_counter
+                while not self.stop_scan_event.is_set():
+                    while not self.pause_scan_event.is_set():
+                        if self.stop_scan_event.is_set():
+                            return
+                        time.sleep(0.05)
+                    if self.stop_scan_event.is_set():
+                        return
+                    try:
+                        next_file = work_queue.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        try:
+                            summary = scan_single_file_safely(
+                                next_file,
+                                compiled_rules,
+                                config["keywords"],
+                                config["auto_detect"],
+                                config["ignore_case"],
+                                config["random_tokens"],
+                                config["registry_scan"],
+                                config["raw_hive_scan"]
+                            )
+                        except Exception as error:
+                            summary = FileScanSummary(str(next_file), 0, [], True, f"Scan error: {error}")
+                        with state_lock:
+                            results.append(summary)
+                            completed_files.add(checkpoint_path_key(next_file))
+                            scanned_counter += 1
+                            if summary.findings:
+                                matched_counter += 1
+                            cur_scanned = scanned_counter
+                            cur_matched = matched_counter
+                            snapshot = (
+                                list(results)
+                                if cur_scanned % 5 == 0 or cur_scanned == total_files
+                                else None
+                            )
+                        if snapshot is not None:
+                            self.ui_queue.put((
+                                "progress", cur_scanned, total_files, cur_matched, snapshot
+                            ))
+                        save_checkpoint()
+                    finally:
+                        work_queue.task_done()
+
+            worker_count = PARALLEL_WORKER_COUNT if config["parallel"] else 1
+            threads = [threading.Thread(target=worker_loop, daemon=True) for _ in range(worker_count)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            return not self.stop_scan_event.is_set()
+
+        save_checkpoint(force=True)
+        if total_files == 0 or self.stop_scan_event.is_set():
+            save_checkpoint(force=True, complete=not self.stop_scan_event.is_set())
+            self.ui_queue.put((
+                "finished", list(results), total_files, time.time() - start_time,
+                self.stop_scan_event.is_set()
+            ))
+            return
+        compiled_rules = compile_all_rules(config["ignore_case"])
+        ordered_keys = (["."] if "." in groups else []) + sorted(
+            key for key in groups if key != "."
+        )
+        for folder_key in ordered_keys:
+            if self.stop_scan_event.is_set():
+                break
+            if folder_key in completed_folders:
+                continue
+            batch_files = [
+                file_path for file_path in groups[folder_key]
+                if checkpoint_path_key(file_path) not in completed_files
+            ]
+            if not batch_files:
+                with state_lock:
+                    completed_folders.add(folder_key)
+                save_checkpoint(force=True)
+                continue
+            if not scan_batch(batch_files):
+                break
+            with state_lock:
+                completed_folders.add(folder_key)
+            save_checkpoint(force=True)
+        save_checkpoint(force=True, complete=not self.stop_scan_event.is_set())
+        with state_lock:
+            final_results = list(results)
+        self.ui_queue.put((
+            "finished", final_results, total_files, time.time() - start_time,
+            self.stop_scan_event.is_set()
+        ))
+
     def poll_ui_queue(self) -> None:
         try:
             while True:
@@ -2411,12 +2863,19 @@ class MegaSensitiveHunterApp:
                             f"Scanning: {scanned} of {total} files checked ({percent:.2f}%) — "
                             f"{matched_files} files with matches..."
                         )
+                elif kind == "checkpoint_error":
+                    _, error = msg
+                    self.status_message_var.set(f"Checkpoint save failed: {error}")
+                    if not self.checkpoint_error_reported:
+                        self.checkpoint_error_reported = True
+                        self.show_error("Checkpoint Error", error)
                 elif kind == "error":
                     _, error = msg
                     self.scan_in_progress = False
                     self.scan_is_paused = False
                     self.stop_scan_indicator()
                     self.start_btn.config(state="normal")
+                    self.resume_btn.config(state="normal")
                     self.pause_btn.config(state="disabled", text="Pause Scan")
                     self.stop_btn.config(state="disabled")
                     self.status_message_var.set("Scan failed. See error details.")
@@ -2427,6 +2886,7 @@ class MegaSensitiveHunterApp:
                     self.scan_is_paused = False
                     self.stop_scan_indicator()
                     self.start_btn.config(state="normal")
+                    self.resume_btn.config(state="normal")
                     self.pause_btn.config(state="disabled", text="Pause Scan")
                     self.stop_btn.config(state="disabled")
                     self.all_file_results = final_results
@@ -2574,7 +3034,19 @@ class MegaSensitiveHunterApp:
         for line_num in sorted(by_line):
             line_hits = by_line[line_num]
             raw_line = line_hits[0].full_line_text
-            display_line, spans = redact_line_with_spans(raw_line, line_hits, redact_on)
+            if getattr(summary, "checkpoint_redacted", False):
+                display_line = raw_line
+                spans = []
+                seen_spans = set()
+                for hit in line_hits:
+                    start = max(0, min(hit.line_start_col, len(display_line)))
+                    end = max(start, min(hit.line_end_col, len(display_line)))
+                    if end > start and (start, end) not in seen_spans:
+                        spans.append((start, end, hit.probability))
+                        seen_spans.add((start, end))
+                spans.sort(key=lambda item: item[0])
+            else:
+                display_line, spans = redact_line_with_spans(raw_line, line_hits, redact_on)
             reasons = ", ".join(f"[{hit.probability}] {hit.rule_name}" for hit in line_hits)
             lines.append(f"Line {line_num} — {reasons}")
             if not context_preview:
