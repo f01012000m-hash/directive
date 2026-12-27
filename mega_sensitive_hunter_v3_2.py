@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 
-MEGA & LOCAL SENSITIVE DATA HUNTER v3.1 (mega_sensitive_hunter_v3_1.py)
+MEGA & LOCAL SENSITIVE DATA HUNTER v3.2 (mega_sensitive_hunter_v3_2.py)
 
 What this program does (in plain language):
 This script helps you find passwords, API keys, and personal information
 stored in your files, so you can protect or remove them. It is written for
 people who are new to programming and want a safe, easy-to-use desktop tool.
 
-It opens an Ubuntu desktop window with ZERO pip dependencies.
+It opens an Ubuntu desktop window with standard Python tools. Optional Registry parsing uses python-registry when installed.
 Includes a live STORAGE SCOPE SWITCH at the top of the window:
 "MEGA Cloud Drive Only": Restricts browsing & scanning strictly to
            your rclone MEGA mount (/home/developer/MEGA) and reads 1 file at
@@ -17,8 +17,8 @@ Includes a live STORAGE SCOPE SWITCH at the top of the window:
 "Local Drive Only": Restricts browsing & scanning strictly to your
            local drive (/home/developer), hiding /home/developer/MEGA completely
            while enabling fast multi-threaded SSD scanning.
-Highlights every True/False (Yes/No) toggle in BLUE inside the UI and in
-       a clearly marked BLUE TOGGLE ZONE at the top of this file.
+Highlights every True/False (Yes/No) toggle in the left UI column and in
+       a clearly marked FEATURE TOGGLE ZONE at the top of this file.
 Detects prefixed & standard passwords, secrets, API keys, tokens,
        usernames, emails, phone numbers, SSNs, and Luhn-validated credit cards.
 Supports live Pause, Resume, Stop, and non-destructive Redaction.
@@ -26,20 +26,20 @@ Matches are color-highlighted in the preview: red = Critical, orange = High, yel
 
 Quick start (about 30 seconds):
     1. Install Python 3 and Tkinter (setup steps below).
-    2. Run: python3 mega_sensitive_hunter_v3_1.py
+    2. Run: python3 mega_sensitive_hunter_v3_2.py
     3. Click "Browse Folder/File..." to choose a folder, then "Start Scan".
     You will see: settings and toggles at the top, a list of files with
     matches on the left, and a preview on the right. Sensitive values are
     hidden as [REDACTED ...] by default.
 
 Who it is for: anyone who wants to find and protect sensitive data in their
-own files. All advanced options live in the BLUE TOGGLE ZONE below; the
+own files. All advanced options live in the FEATURE TOGGLE ZONE below; the
 defaults are safe, so you can simply run it.
 
 One-time setup on Ubuntu:
     sudo apt update && sudo apt install -y python3-tk
-    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_1.py
-    /home/developer/Documents/mega_sensitive_hunter_v3_1.py
+    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_2.py
+    /home/developer/Documents/mega_sensitive_hunter_v3_2.py
 
 """
 
@@ -108,7 +108,7 @@ HIVE_FILENAMES_UPPER = {name.upper() for name in HIVE_FILENAMES}
 HIVE_EXTENSIONS = {".hve", ".log", ".log1", ".log2", ".alt", ".sav", ".blf", ".regtrans-ms"}
 
 # ==================================================================
-# [BLUE TOGGLE ZONE] - ALL YES/NO (True/False) SWITCHES ARE LISTED HERE
+# [FEATURE TOGGLE ZONE] - ALL YES/NO (True/False) SWITCHES ARE LISTED HERE
 # Change any value below to True (Yes / ON) or False (No / OFF).
 # Every single switch below can ALSO be toggled live in BLUE inside the UI!
 # ==================================================================
@@ -198,7 +198,7 @@ START_WITH_RED_TEAM = False
 # False = No  / OFF (Uses the normal probability filter unless Red Team is active)
 START_WITH_BLUE_TEAM = False
 
-# ---------- END OF BLUE TOGGLE ZONE ----------
+# ---------- END OF FEATURE TOGGLE ZONE ----------
 
 
 # Default keywords pre-filled in the keyword box
@@ -408,29 +408,41 @@ LIGHT_THEME = {
     "accent": "#b91c1c",
     "accent_light": "#7f1d1d",
     "info": "#1d4ed8",
-    "metal": "#9ca3af"
+    "metal": "#9ca3af",
+    "critical": "#b91c1c",
+    "critical_text": "#ffffff",
+    "high": "#c2410c",
+    "high_text": "#111827",
+    "medium": "#ca8a04",
+    "medium_text": "#111827"
 }
 DARK_THEME = {
-    "bg": "#050505",
-    "panel": "#111111",
-    "text": "#f5f5f5",
-    "entry_bg": "#1c1c1c",
-    "btn_bg": "#2a0a0a",
-    "btn_fg": "#f5f5f5",
-    "scan_bg": "#8b0000",
-    "pause_bg": "#b45309",
+    "bg": "#0b0d10",
+    "panel": "#151a21",
+    "text": "#e5e7eb",
+    "entry_bg": "#1f2937",
+    "btn_bg": "#3b1d24",
+    "btn_fg": "#f3f4f6",
+    "scan_bg": "#7f1d1d",
+    "pause_bg": "#a16207",
     "stop_bg": "#7f1d1d",
-    "toggle_blue_fg": "#f87171",
-    "toggle_blue_bg": "#1f0909",
+    "toggle_blue_fg": "#e5a3a3",
+    "toggle_blue_bg": "#2a1618",
     "mega_badge": "#7f1d1d",
     "local_badge": "#991b1b",
-    "tree_bg": "#0d0d0d",
-    "tree_sel": "#4c0519",
-    "status_bg": "#111111",
-    "accent": "#b91c1c",
-    "accent_light": "#f87171",
-    "info": "#60a5fa",
-    "metal": "#3f3f46"
+    "tree_bg": "#11151a",
+    "tree_sel": "#3f1d26",
+    "status_bg": "#151a21",
+    "accent": "#b45454",
+    "accent_light": "#e5a3a3",
+    "info": "#93c5fd",
+    "metal": "#4b5563",
+    "critical": "#7f1d1d",
+    "critical_text": "#fee2e2",
+    "high": "#9a3412",
+    "high_text": "#ffedd5",
+    "medium": "#a16207",
+    "medium_text": "#fef3c7"
 }
 
 # ==================================================================
@@ -615,6 +627,19 @@ def parse_extension_filter_box(raw_text: str) -> Optional[set]:
     return exts or None
 
 
+def write_json_atomic(path: Path, data: dict) -> None:
+    """Writes JSON through a temporary file so interruption cannot corrupt the original."""
+    temporary_path = path.with_name(f".{path.name}.tmp")
+    try:
+        temporary_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(temporary_path, path)
+    finally:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def compile_all_rules(ignore_case: bool) -> List[dict]:
     """Pre-compiles all detection regex patterns once for fast scanning."""
     flags = re.IGNORECASE if ignore_case else 0
@@ -718,58 +743,61 @@ def redact_line_safely(line_text: str, line_findings: Sequence[MatchFinding], re
 # ==================================================================
 
 
-def scan_text_content(
+def scan_builtin_rules(
     full_text: str,
     file_path_str: str,
     compiled_rules: List[dict],
-    custom_keywords: Sequence[str],
-    auto_detect_on: bool,
-    ignore_case: bool,
-    random_tokens_on: bool
+    line_starts: List[int],
+    covered_spans: List[Tuple[int, int]]
 ) -> List[MatchFinding]:
-    """Scans decoded text for rules, prefixed keywords, and random tokens."""
+    """Finds built-in secret, username, email, phone, SSN, and card rules."""
     findings: List[MatchFinding] = []
-    line_starts = get_line_start_positions(full_text)
-    covered_spans: List[Tuple[int, int]] = []
+    for rule in compiled_rules:
+        group_idx = rule.get("group", 0)
+        for match in rule["compiled"].finditer(full_text):
+            try:
+                matched_val = match.group(group_idx)
+            except IndexError:
+                continue
+            if not matched_val:
+                continue
+            validator = rule.get("validator")
+            if validator == "luhn" and not passes_luhn_credit_card_check(matched_val):
+                continue
+            if validator == "ssn" and not is_valid_ssn_format(matched_val):
+                continue
+            if validator == "phone" and not is_plausible_phone_number(matched_val):
+                continue
+            g_start, g_end = match.span(group_idx)
+            line_num, col_start = index_to_line_and_column(line_starts, g_start)
+            line_str = extract_single_line(full_text, line_starts, line_num)
+            col_end = min(col_start + len(matched_val), len(line_str))
+            findings.append(MatchFinding(
+                file_path=file_path_str,
+                line_number=line_num,
+                line_start_col=col_start,
+                line_end_col=col_end,
+                rule_name=rule["id"],
+                probability=rule["probability"],
+                raw_secret=matched_val,
+                full_line_text=line_str,
+                global_start=g_start,
+                global_end=g_end
+            ))
+            covered_spans.append((g_start, g_end))
+    return findings
 
-    # 1. Built-in rules (prefixed secrets, usernames, emails, SSNs, credit cards)
-    if auto_detect_on:
-        for rule in compiled_rules:
-            group_idx = rule.get("group", 0)
-            for match in rule["compiled"].finditer(full_text):
-                try:
-                    matched_val = match.group(group_idx)
-                except IndexError:
-                    continue
-                if not matched_val:
-                    continue
-                validator = rule.get("validator")
-                if validator == "luhn" and not passes_luhn_credit_card_check(matched_val):
-                    continue
-                if validator == "ssn" and not is_valid_ssn_format(matched_val):
-                    continue
-                if validator == "phone" and not is_plausible_phone_number(matched_val):
-                    continue
-                g_start, g_end = match.span(group_idx)
-                line_num, col_start = index_to_line_and_column(line_starts, g_start)
-                line_str = extract_single_line(full_text, line_starts, line_num)
-                col_end = min(col_start + len(matched_val), len(line_str))
-                findings.append(MatchFinding(
-                    file_path=file_path_str,
-                    line_number=line_num,
-                    line_start_col=col_start,
-                    line_end_col=col_end,
-                    rule_name=rule["id"],
-                    probability=rule["probability"],
-                    raw_secret=matched_val,
-                    full_line_text=line_str,
-                    global_start=g_start,
-                    global_end=g_end
-                ))
-                covered_spans.append((g_start, g_end))
 
-    # 2. Custom keywords: whole word only, followed by = or : and a value.
-    # Substrings inside longer words (secretary, tokens, guid) and prose don't match.
+def scan_custom_keywords(
+    full_text: str,
+    file_path_str: str,
+    custom_keywords: Sequence[str],
+    ignore_case: bool,
+    line_starts: List[int],
+    covered_spans: List[Tuple[int, int]]
+) -> List[MatchFinding]:
+    """Finds whole-word custom keywords followed by an assignment and value."""
+    findings: List[MatchFinding] = []
     kw_flags = re.IGNORECASE if ignore_case else 0
     for keyword in custom_keywords:
         if not keyword:
@@ -799,35 +827,69 @@ def scan_text_content(
                 global_end=g_end
             ))
             covered_spans.append((g_start, g_end))
+    return findings
 
-    # 3. High-entropy random tokens
+
+def scan_random_tokens(
+    full_text: str,
+    file_path_str: str,
+    line_starts: List[int],
+    covered_spans: List[Tuple[int, int]]
+) -> List[MatchFinding]:
+    """Finds high-entropy random-looking tokens not already covered by another rule."""
+    findings: List[MatchFinding] = []
+    for match in RANDOM_TOKEN_PATTERN.finditer(full_text):
+        token_str = match.group(0)
+        if len(token_str) > MAX_TOKEN_LENGTH:
+            continue
+        if not (any(char.isdigit() for char in token_str) and any(char.isalpha() for char in token_str)):
+            continue
+        if calculate_randomness_entropy(token_str) < ENTROPY_THRESHOLD:
+            continue
+        g_start, g_end = match.span()
+        if any(g_start < end and start < g_end for start, end in covered_spans):
+            continue
+        line_num, col_start = index_to_line_and_column(line_starts, g_start)
+        line_str = extract_single_line(full_text, line_starts, line_num)
+        col_end = min(col_start + len(token_str), len(line_str))
+        findings.append(MatchFinding(
+            file_path=file_path_str,
+            line_number=line_num,
+            line_start_col=col_start,
+            line_end_col=col_end,
+            rule_name="High-Entropy Random Token",
+            probability="MEDIUM",
+            raw_secret=token_str,
+            full_line_text=line_str,
+            global_start=g_start,
+            global_end=g_end
+        ))
+        covered_spans.append((g_start, g_end))
+    return findings
+
+
+def scan_text_content(
+    full_text: str,
+    file_path_str: str,
+    compiled_rules: List[dict],
+    custom_keywords: Sequence[str],
+    auto_detect_on: bool,
+    ignore_case: bool,
+    random_tokens_on: bool
+) -> List[MatchFinding]:
+    """Scans decoded text for rules, prefixed keywords, and random tokens."""
+    line_starts = get_line_start_positions(full_text)
+    covered_spans: List[Tuple[int, int]] = []
+    findings: List[MatchFinding] = []
+    if auto_detect_on:
+        findings.extend(scan_builtin_rules(
+            full_text, file_path_str, compiled_rules, line_starts, covered_spans
+        ))
+    findings.extend(scan_custom_keywords(
+        full_text, file_path_str, custom_keywords, ignore_case, line_starts, covered_spans
+    ))
     if auto_detect_on and random_tokens_on:
-        for match in RANDOM_TOKEN_PATTERN.finditer(full_text):
-            token_str = match.group(0)
-            if len(token_str) > MAX_TOKEN_LENGTH:
-                continue
-            if not (any(char.isdigit() for char in token_str) and any(char.isalpha() for char in token_str)):
-                continue
-            if calculate_randomness_entropy(token_str) < ENTROPY_THRESHOLD:
-                continue
-            g_start, g_end = match.span()
-            if any(g_start < end and start < g_end for start, end in covered_spans):
-                continue
-            line_num, col_start = index_to_line_and_column(line_starts, g_start)
-            line_str = extract_single_line(full_text, line_starts, line_num)
-            col_end = min(col_start + len(token_str), len(line_str))
-            findings.append(MatchFinding(
-                file_path=file_path_str,
-                line_number=line_num,
-                line_start_col=col_start,
-                line_end_col=col_end,
-                rule_name="High-Entropy Random Token",
-                probability="MEDIUM",
-                raw_secret=token_str,
-                full_line_text=line_str,
-                global_start=g_start,
-                global_end=g_end
-            ))
+        findings.extend(scan_random_tokens(full_text, file_path_str, line_starts, covered_spans))
     findings = [finding for finding in findings if finding.raw_secret not in ALLOWED_EXACT_VALUES]
     findings.sort(key=lambda finding: (finding.line_number, finding.line_start_col, -PROBABILITY_RANK.get(finding.probability, 0)))
     return findings
@@ -1175,13 +1237,13 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
 
 
 class MegaSensitiveHunterApp:
-    """Desktop GUI with Blue Toggle Switches, MEGA vs Local Isolation, and Redaction."""
+    """Desktop GUI with Feature Toggles, MEGA vs Local Isolation, and Redaction."""
 
     def __init__(self, root: tk.Tk, startup_folder: str) -> None:
         self.root = root
-        self.root.title("MEGA & Local Sensitive Data Hunter v3.1 — Ubuntu Scanner")
+        self.root.title("MEGA & Local Sensitive Data Hunter v3.2 — Ubuntu Scanner")
         self.root.geometry("1340x1000")
-        self.root.minsize(1060, 800)
+        self.root.minsize(1200, 800)
         # Threading & scan state
         self.stop_scan_event = threading.Event()
         self.pause_scan_event = threading.Event()
@@ -1197,7 +1259,7 @@ class MegaSensitiveHunterApp:
         self.toggle_status_vars: List[Tuple[tk.BooleanVar, tk.StringVar]] = []
         self.sort_column = "probability"
         self.sort_reverse = True
-        # --- ALL BLUE TOGGLE SWITCHES BOUND TO LIVE UI VARIABLES ---
+        # --- ALL FEATURE TOGGLES BOUND TO LIVE UI VARIABLES ---
         self.mega_mode_var = tk.BooleanVar(value=START_IN_MEGA_MODE)
         self.redact_on_var = tk.BooleanVar(value=START_WITH_REDACTION_ON)
         self.auto_detect_var = tk.BooleanVar(value=START_WITH_AUTO_DETECT_ON)
@@ -1229,7 +1291,6 @@ class MegaSensitiveHunterApp:
         self.build_storage_mode_banner()
         self.build_top_folder_bar()
         self.build_keywords_and_filter_bar()
-        self.build_all_blue_toggles_panel()
         self.build_progress_and_action_bar()
         self.build_split_results_area()
         self.build_bottom_status_bar()
@@ -1245,7 +1306,7 @@ class MegaSensitiveHunterApp:
     # ------------------------------------------------------------------
 
     def build_storage_mode_banner(self) -> None:
-        """Prominent Blue Toggle Switch for MEGA Cloud Drive Only vs. Local Drive Only."""
+        """Prominent Storage Scope Toggle for MEGA Cloud Drive Only vs. Local Drive Only."""
         banner = tk.Frame(self.root, padx=12, pady=8)
         banner.pack(side="top", fill="x")
         self.register_widget(banner, "blue_box")
@@ -1333,11 +1394,11 @@ class MegaSensitiveHunterApp:
     def build_all_blue_toggles_panel(self) -> None:
         """Displays grouped, collapsible feature switches in script order."""
         self.toggles_box = tk.LabelFrame(
-            self.root, text=" FEATURE TOGGLES — Vertical ON/OFF List ",
-            padx=DESIGN_TOKENS["spacing_lg"], pady=DESIGN_TOKENS["spacing_md"],
+            self.toggle_pane, text=" FEATURE TOGGLES ",
+            padx=DESIGN_TOKENS["spacing_md"], pady=DESIGN_TOKENS["spacing_md"],
             font=DESIGN_TOKENS["font_bold"]
         )
-        self.toggles_box.pack(side="top", fill="x", padx=12, pady=(6, 4))
+        self.toggles_box.pack(side="top", fill="both", expand=True, padx=6, pady=(6, 4))
         self.register_widget(self.toggles_box, "blue_box")
         toggle_entries = [
             ("1. Redact Sensitive Values", self.redact_on_var, self.on_live_redact_toggle),
@@ -1404,7 +1465,8 @@ class MegaSensitiveHunterApp:
         self.toggle_status_vars.append((variable, status_var))
         toggle = tk.Checkbutton(
             row, text=label, variable=variable, font=DESIGN_TOKENS["font_bold"],
-            takefocus=True, command=lambda: self.on_vertical_toggle(command)
+            takefocus=True, anchor="w", wraplength=150,
+            command=lambda: self.on_vertical_toggle(command)
         )
         toggle.pack(side="left")
         self.register_widget(toggle, "blue_chk")
@@ -1465,12 +1527,16 @@ class MegaSensitiveHunterApp:
         self.paned = tk.PanedWindow(container, orient="horizontal", sashwidth=6, sashrelief="raised")
         self.paned.pack(fill="both", expand=True)
         self.register_widget(self.paned, "bg")
+        self.toggle_pane = tk.Frame(self.paned)
+        self.paned.add(self.toggle_pane, minsize=180, width=260, stretch="never")
+        self.register_widget(self.toggle_pane, "panel")
+        self.build_all_blue_toggles_panel()
         self.build_matching_files_pane()
         self.build_preview_pane()
 
     def build_matching_files_pane(self) -> None:
         left = tk.Frame(self.paned)
-        self.paned.add(left, minsize=420, stretch="always")
+        self.paned.add(left, minsize=420, width=520, stretch="always")
         self.register_widget(left, "panel")
         left_title = tk.Label(
             left, text="Matching Files (Click a row to inspect)",
@@ -1509,13 +1575,15 @@ class MegaSensitiveHunterApp:
         self.tree.pack(side="left", fill="both", expand=True)
         tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         tree_scroll.pack(side="right", fill="y")
-        self.tree.configure(yscrollcommand=tree_scroll.set)
+        tree_scroll_x = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
+        tree_scroll_x.pack(side="bottom", fill="x")
+        self.tree.configure(yscrollcommand=tree_scroll.set, xscrollcommand=tree_scroll_x.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_file_row_clicked)
         self.tree.bind("<Double-1>", self.on_folder_column_double_click)
 
     def build_preview_pane(self) -> None:
         right = tk.Frame(self.paned)
-        self.paned.add(right, minsize=440, stretch="always")
+        self.paned.add(right, minsize=440, width=520, stretch="always")
         self.register_widget(right, "panel")
         right_title = tk.Label(
             right, text="File Location & Matched Information",
@@ -1623,79 +1691,62 @@ class MegaSensitiveHunterApp:
             message = f"{message}\n\nDebug details:\n{traceback.format_exc()}"
         messagebox.showerror(title, message)
 
-    def apply_color_theme(self) -> None:
-        theme = DARK_THEME if self.dark_mode_var.get() else LIGHT_THEME
-        self.root.configure(bg=theme["bg"])
-        for widget, role in self.themed_widgets:
-            try:
-                if role == "bg":
-                    widget.configure(bg=theme["bg"])
-                elif role == "blue_box":
-                    widget.configure(bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"])
-                elif role == "blue_lbl":
-                    widget.configure(bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"])
-                elif role == "blue_chk":
-                    widget.configure(
-                        bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"],
-                        activebackground=theme["toggle_blue_bg"], activeforeground=theme["toggle_blue_fg"],
-                        selectcolor=theme["entry_bg"],
-                        highlightthickness=DESIGN_TOKENS["focus_width"],
-                        highlightbackground=theme.get("metal", theme["btn_bg"]),
-                        highlightcolor=theme.get("accent_light", theme["text"])
-                    )
-                elif role == "panel":
-                    widget.configure(bg=theme["panel"])
-                elif role == "lbl":
-                    widget.configure(bg=theme["bg"], fg=theme["text"])
-                elif role == "panel_lbl":
-                    widget.configure(bg=theme["panel"], fg=theme["text"])
-                elif role == "entry":
-                    widget.configure(
-                        bg=theme["entry_bg"], fg=theme["text"],
-                        insertbackground=theme["text"], relief="solid", bd=1,
-                        highlightthickness=DESIGN_TOKENS["focus_width"],
-                        highlightbackground=theme.get("metal", theme["entry_bg"]),
-                        highlightcolor=theme.get("accent_light", theme["text"])
-                    )
-                elif role == "btn":
-                    widget.configure(
-                        bg=theme["btn_bg"], fg=theme["btn_fg"], relief="raised", bd=1,
-                        activebackground=theme.get("accent", theme["btn_bg"]),
-                        activeforeground=theme["btn_fg"],
-                        highlightthickness=DESIGN_TOKENS["focus_width"],
-                        highlightbackground=theme.get("metal", theme["btn_bg"]),
-                        highlightcolor=theme.get("accent_light", theme["text"])
-                    )
-                elif role == "scan_btn":
-                    widget.configure(
-                        bg=theme["scan_bg"], fg="white", relief="raised", bd=1,
-                        activebackground=theme["accent"], activeforeground="white",
-                        highlightthickness=DESIGN_TOKENS["focus_width"],
-                        highlightbackground=theme["metal"], highlightcolor=theme["accent_light"]
-                    )
-                elif role == "pause_btn":
-                    widget.configure(
-                        bg=theme["pause_bg"], fg="white", relief="raised", bd=1,
-                        activebackground=theme["accent"], activeforeground="white",
-                        highlightthickness=DESIGN_TOKENS["focus_width"],
-                        highlightbackground=theme["metal"], highlightcolor=theme["accent_light"]
-                    )
-                elif role == "stop_btn":
-                    widget.configure(
-                        bg=theme["stop_bg"], fg="white", relief="raised", bd=1,
-                        activebackground=theme["accent"], activeforeground="white",
-                        highlightthickness=DESIGN_TOKENS["focus_width"],
-                        highlightbackground=theme["metal"], highlightcolor=theme["accent_light"]
-                    )
-                elif role == "status":
-                    widget.configure(bg=theme["status_bg"], fg=theme["text"])
-            except tk.TclError:
-                pass
-        self.update_mode_badge()
+    def configure_widget_theme(self, widget: tk.Widget, role: str, theme: dict) -> None:
+        """Applies one registered widget role using the active color theme."""
+        simple_roles = {
+            "bg": {"bg": theme["bg"]},
+            "panel": {"bg": theme["panel"]},
+            "lbl": {"bg": theme["bg"], "fg": theme["text"]},
+            "panel_lbl": {"bg": theme["panel"], "fg": theme["text"]},
+            "status": {"bg": theme["status_bg"], "fg": theme["text"]},
+        }
+        if role in simple_roles:
+            widget.configure(**simple_roles[role])
+            return
+        if role in ("blue_box", "blue_lbl"):
+            widget.configure(bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"])
+        elif role == "blue_chk":
+            widget.configure(
+                bg=theme["toggle_blue_bg"], fg=theme["toggle_blue_fg"],
+                activebackground=theme["toggle_blue_bg"], activeforeground=theme["toggle_blue_fg"],
+                selectcolor=theme["entry_bg"],
+                highlightthickness=DESIGN_TOKENS["focus_width"],
+                highlightbackground=theme.get("metal", theme["btn_bg"]),
+                highlightcolor=theme.get("accent_light", theme["text"])
+            )
+        elif role == "entry":
+            widget.configure(
+                bg=theme["entry_bg"], fg=theme["text"],
+                insertbackground=theme["text"], relief="solid", bd=1,
+                highlightthickness=DESIGN_TOKENS["focus_width"],
+                highlightbackground=theme.get("metal", theme["entry_bg"]),
+                highlightcolor=theme.get("accent_light", theme["text"])
+            )
+        elif role == "btn":
+            widget.configure(
+                bg=theme["btn_bg"], fg=theme["btn_fg"], relief="raised", bd=1,
+                activebackground=theme.get("accent", theme["btn_bg"]),
+                activeforeground=theme["btn_fg"],
+                highlightthickness=DESIGN_TOKENS["focus_width"],
+                highlightbackground=theme.get("metal", theme["btn_bg"]),
+                highlightcolor=theme.get("accent_light", theme["text"])
+            )
+        elif role in ("scan_btn", "pause_btn", "stop_btn"):
+            background = theme[role.replace("_btn", "_bg")]
+            widget.configure(
+                bg=background, fg="white", relief="raised", bd=1,
+                activebackground=theme["accent"], activeforeground="white",
+                highlightthickness=DESIGN_TOKENS["focus_width"],
+                highlightbackground=theme["metal"], highlightcolor=theme["accent_light"]
+            )
+
+    def configure_preview_theme(self, theme: dict) -> None:
         self.preview_box.configure(
             bg=theme["panel"], fg=theme["text"], insertbackground=theme["accent_light"],
             selectbackground=theme["tree_sel"], selectforeground=theme["text"]
         )
+
+    def configure_tree_theme(self, theme: dict) -> None:
         style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
@@ -1715,6 +1766,18 @@ class MegaSensitiveHunterApp:
             foreground=[("selected", theme["text"])]
         )
 
+    def apply_color_theme(self) -> None:
+        theme = DARK_THEME if self.dark_mode_var.get() else LIGHT_THEME
+        self.root.configure(bg=theme["bg"])
+        for widget, role in self.themed_widgets:
+            try:
+                self.configure_widget_theme(widget, role, theme)
+            except tk.TclError:
+                pass
+        self.update_mode_badge()
+        self.configure_preview_theme(theme)
+        self.configure_tree_theme(theme)
+
     def create_ubuntu_desktop_shortcut(self) -> None:
         """Creates a trusted Ubuntu .desktop shortcut with Terminal=false."""
         script_path = Path(__file__).resolve()
@@ -1724,7 +1787,7 @@ class MegaSensitiveHunterApp:
             "[Desktop Entry]\n"
             "Version=1.0\n"
             "Type=Application\n"
-            "Name=MEGA & Local Data Hunter v3.1\n"
+            "Name=MEGA & Local Data Hunter v3.2\n"
             "Comment=Scan MEGA storage or local drives for passwords, keys, usernames, and PII\n"
             f'Exec=/usr/bin/env python3 "{script_path}"\n'
             "Icon=system-search\n"
@@ -1763,7 +1826,7 @@ class MegaSensitiveHunterApp:
             messagebox.showinfo(
                 "Desktop Shortcut Created",
                 "Launcher created at:\n" + "\n".join(created) +
-                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.1' on your Desktop "
+                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.2' on your Desktop "
                 "or open it from your Ubuntu Applications menu without opening a terminal."
             )
             self.status_message_var.set("Desktop shortcut created successfully.")
@@ -1790,7 +1853,7 @@ class MegaSensitiveHunterApp:
             if not overwrite:
                 return
         try:
-            PRESET_SAVE_FILE.write_text(json.dumps({"keywords": keywords}, indent=2), encoding="utf-8")
+            write_json_atomic(PRESET_SAVE_FILE, {"keywords": keywords})
             self.status_message_var.set(f"Saved {len(keywords)} keywords to {PRESET_SAVE_FILE}")
         except OSError as error:
             self.show_error("Save Error", error)
@@ -1801,48 +1864,39 @@ class MegaSensitiveHunterApp:
             return
         try:
             data = json.loads(PRESET_SAVE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Preset must contain a JSON object.")
             keywords = data.get("keywords", [])
+            if not isinstance(keywords, list) or not all(isinstance(item, str) for item in keywords):
+                raise ValueError("Preset keywords must be a list of text values.")
             self.keywords_var.set(", ".join(keywords))
             self.status_message_var.set(f"Loaded {len(keywords)} keywords from preset.")
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError) as error:
             self.show_error("Load Error", error)
 
     # ------------------------------------------------------------------
     # SCANNING, PAUSING, RESUMING & STOPPING
     # ------------------------------------------------------------------
 
-    def start_scan(self) -> None:
-        if self.scan_in_progress:
-            return
-        folder_str = self.folder_var.get().strip()
-        if not folder_str:
-            messagebox.showwarning("No Target Selected", "Please select a folder or file to scan first.")
-            return
-        root_path = Path(folder_str).expanduser()
-        mega_path = Path(MEGA_MOUNT_FOLDER).expanduser()
-        is_mega = self.mega_mode_var.get()
-        # Enforce storage mode boundaries before starting
+    def validate_scan_target(self, root_path: Path, is_mega: bool, mega_path: Path) -> bool:
+        """Checks scope and path validity before any scan state is changed."""
         if is_mega and not is_path_inside_folder(root_path, mega_path):
             messagebox.showwarning(
                 "MEGA Mode Active",
                 f"Storage Scope is set to 'MEGA Cloud Drive Only'.\n"
                 f"Target path must be inside {MEGA_MOUNT_FOLDER}."
             )
-            return
+            return False
         if not is_mega and is_path_inside_folder(root_path, mega_path):
             messagebox.showwarning(
                 "Local Drive Mode Active",
                 f"Storage Scope is set to 'Local Drive Only'.\n"
                 f"Scanning {MEGA_MOUNT_FOLDER} is disabled in Local mode."
             )
-            return
+            return False
         if not root_path.exists():
-            messagebox.showwarning(
-                "Path Not Found",
-                f"The path does not exist:\n{root_path}"
-            )
-            return
-        # Warn if MEGA folder appears unmounted/empty
+            messagebox.showwarning("Path Not Found", f"The path does not exist:\n{root_path}")
+            return False
         if is_mega and root_path.is_dir():
             try:
                 if not any(root_path.iterdir()):
@@ -1852,25 +1906,14 @@ class MegaSensitiveHunterApp:
                         f"Your rclone mount might not be active yet.\n\nScan anyway?"
                     )
                     if not proceed:
-                        return
+                        return False
             except OSError:
                 pass
-        self.stop_scan_event.clear()
-        self.pause_scan_event.set()
-        self.scan_in_progress = True
-        self.scan_is_paused = False
-        self.all_file_results.clear()
-        self.displayed_results.clear()
-        self.currently_selected_file = None
-        self.progress_percent_var.set(0.0)
-        for row in self.tree.get_children():
-            self.tree.delete(row)
-        self.clear_preview_box()
-        self.start_btn.config(state="disabled")
-        self.pause_btn.config(state="normal", text="Pause Scan")
-        self.stop_btn.config(state="normal")
-        self.status_message_var.set("Discovering files to scan...")
-        scan_config = {
+        return True
+
+    def build_scan_config(self, is_mega: bool, mega_path: Path) -> dict:
+        """Builds the immutable settings dictionary used by the scan worker."""
+        return {
             "keywords": parse_comma_separated_keywords(self.keywords_var.get()),
             "extensions": parse_extension_filter_box(self.extensions_var.get()),
             "auto_detect": self.auto_detect_var.get(),
@@ -1886,6 +1929,35 @@ class MegaSensitiveHunterApp:
             "raw_hive_scan": self.raw_hive_scan_var.get(),
             "include_hidden": self.hidden_files_var.get(),
         }
+
+    def start_scan(self) -> None:
+        if self.scan_in_progress:
+            return
+        folder_str = self.folder_var.get().strip()
+        if not folder_str:
+            messagebox.showwarning("No Target Selected", "Please select a folder or file to scan first.")
+            return
+        root_path = Path(folder_str).expanduser()
+        mega_path = Path(MEGA_MOUNT_FOLDER).expanduser()
+        is_mega = self.mega_mode_var.get()
+        if not self.validate_scan_target(root_path, is_mega, mega_path):
+            return
+        self.stop_scan_event.clear()
+        self.pause_scan_event.set()
+        self.scan_in_progress = True
+        self.scan_is_paused = False
+        self.all_file_results.clear()
+        self.displayed_results.clear()
+        self.currently_selected_file = None
+        self.progress_percent_var.set(0.0)
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        self.clear_preview_box()
+        self.start_btn.config(state="disabled")
+        self.pause_btn.config(state="normal", text="Pause Scan")
+        self.stop_btn.config(state="normal")
+        self.status_message_var.set("Discovering files to scan...")
+        scan_config = self.build_scan_config(is_mega, mega_path)
         coordinator = threading.Thread(
             target=self.background_scan_coordinator,
             args=(root_path, scan_config),
@@ -1918,6 +1990,12 @@ class MegaSensitiveHunterApp:
         self.status_message_var.set("Stopping scan immediately...")
 
     def background_scan_coordinator(self, root_path: Path, config: dict) -> None:
+        try:
+            self._background_scan_coordinator(root_path, config)
+        except Exception as error:
+            self.ui_queue.put(("error", error))
+
+    def _background_scan_coordinator(self, root_path: Path, config: dict) -> None:
         start_time = time.time()
         candidate_files = gather_candidate_files(
             root_path,
@@ -1957,27 +2035,32 @@ class MegaSensitiveHunterApp:
                     next_file = work_queue.get_nowait()
                 except queue.Empty:
                     return
-                summary = scan_single_file_safely(
-                    next_file,
-                    compiled_rules,
-                    config["keywords"],
-                    config["auto_detect"],
-                    config["ignore_case"],
-                    config["random_tokens"],
-                    config["registry_scan"],
-                    config["raw_hive_scan"]
-                )
-                with results_lock:
-                    results.append(summary)
-                    scanned_counter += 1
-                    if summary.findings:
-                        matched_counter += 1
-                    cur_scanned = scanned_counter
-                    cur_matched = matched_counter
-                    snapshot = list(results) if (cur_scanned % 5 == 0 or cur_scanned == total_files) else None
-                if snapshot is not None:
-                    self.ui_queue.put(("progress", cur_scanned, total_files, cur_matched, snapshot))
-                work_queue.task_done()
+                try:
+                    summary = scan_single_file_safely(
+                        next_file,
+                        compiled_rules,
+                        config["keywords"],
+                        config["auto_detect"],
+                        config["ignore_case"],
+                        config["random_tokens"],
+                        config["registry_scan"],
+                        config["raw_hive_scan"]
+                    )
+                except Exception as error:
+                    summary = FileScanSummary(str(next_file), 0, [], True, f"Scan error: {error}")
+                try:
+                    with results_lock:
+                        results.append(summary)
+                        scanned_counter += 1
+                        if summary.findings:
+                            matched_counter += 1
+                        cur_scanned = scanned_counter
+                        cur_matched = matched_counter
+                        snapshot = list(results) if (cur_scanned % 5 == 0 or cur_scanned == total_files) else None
+                    if snapshot is not None:
+                        self.ui_queue.put(("progress", cur_scanned, total_files, cur_matched, snapshot))
+                finally:
+                    work_queue.task_done()
 
         worker_count = PARALLEL_WORKER_COUNT if config["parallel"] else 1
         threads = [threading.Thread(target=worker_loop, daemon=True) for _ in range(worker_count)]
@@ -2004,6 +2087,15 @@ class MegaSensitiveHunterApp:
                             f"Scanning: {scanned} of {total} files checked ({percent:.2f}%) — "
                             f"{matched_files} files with matches..."
                         )
+                elif kind == "error":
+                    _, error = msg
+                    self.scan_in_progress = False
+                    self.scan_is_paused = False
+                    self.start_btn.config(state="normal")
+                    self.pause_btn.config(state="disabled", text="Pause Scan")
+                    self.stop_btn.config(state="disabled")
+                    self.status_message_var.set("Scan failed. See error details.")
+                    self.show_error("Scan Error", error)
                 elif kind == "finished":
                     _, final_results, total_files, elapsed, was_stopped = msg
                     self.scan_in_progress = False
@@ -2212,10 +2304,11 @@ class MegaSensitiveHunterApp:
 
     def apply_preview_highlights(self, highlights: List[Tuple[int, int, str]]) -> None:
         """Colors matched spans: red=Critical, orange=High, yellow=Medium."""
+        theme = DARK_THEME if self.dark_mode_var.get() else LIGHT_THEME
         colors = {
-            "CRITICAL": ("#e53935", "white"),
-            "HIGH": ("#fb8c00", "#212121"),
-            "MEDIUM": ("#fdd835", "#212121"),
+            "CRITICAL": (theme["critical"], theme["critical_text"]),
+            "HIGH": (theme["high"], theme["high_text"]),
+            "MEDIUM": (theme["medium"], theme["medium_text"]),
         }
         for probability in colors:
             self.preview_box.tag_remove(f"finding_{probability}", "1.0", "end")
@@ -2355,6 +2448,10 @@ def main() -> int:
         root = tk.Tk()
         MegaSensitiveHunterApp(root, initial_dir)
         root.mainloop()
+    except tk.TclError as error:
+        print(f"Unable to open the desktop window: {error}")
+        print("Install python3-tk and ensure a display is available, then try again.")
+        return 1
     except KeyboardInterrupt:
         print("\nGoodbye! No files were changed.")
     return 0
