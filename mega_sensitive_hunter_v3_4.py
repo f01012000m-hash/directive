@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 
-MEGA & LOCAL SENSITIVE DATA HUNTER v3.3 (mega_sensitive_hunter_v3_3.py)
+MEGA & LOCAL SENSITIVE DATA HUNTER v3.4 (mega_sensitive_hunter_v3_4.py)
 
 What this program does (in plain language):
 This script helps you find passwords, API keys, and personal information
@@ -26,7 +26,7 @@ Matches are color-highlighted in the preview: red = Critical, orange = High, yel
 
 Quick start (about 30 seconds):
     1. Install Python 3 and Tkinter (setup steps below).
-    2. Run: python3 mega_sensitive_hunter_v3_3.py
+    2. Run: python3 mega_sensitive_hunter_v3_4.py
     3. Click "Browse Folder/File..." to choose a folder, then "Start Scan".
     You will see: settings and toggles at the top, a list of files with
     matches on the left, and a preview on the right. Sensitive values are
@@ -38,8 +38,8 @@ defaults are safe, so you can simply run it.
 
 One-time setup on Ubuntu:
     sudo apt update && sudo apt install -y python3-tk
-    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_3.py
-    /home/developer/Documents/mega_sensitive_hunter_v3_3.py
+    chmod +x /home/developer/Documents/mega_sensitive_hunter_v3_4.py
+    /home/developer/Documents/mega_sensitive_hunter_v3_4.py
 
 """
 
@@ -474,10 +474,25 @@ def is_path_inside_folder(candidate_path: Path, parent_folder: Path) -> bool:
         cand_resolved = candidate_path.expanduser().resolve()
         parent_resolved = parent_folder.expanduser().resolve()
         return cand_resolved == parent_resolved or parent_resolved in cand_resolved.parents
-    except OSError:
-        cand_str = os.path.abspath(str(candidate_path))
-        parent_str = os.path.abspath(str(parent_folder))
-        return cand_str == parent_str or cand_str.startswith(parent_str + os.sep)
+    except (OSError, RuntimeError):
+        cand_str = os.path.abspath(os.path.expanduser(str(candidate_path)))
+        parent_str = os.path.abspath(os.path.expanduser(str(parent_folder)))
+        try:
+            return os.path.commonpath([cand_str, parent_str]) == parent_str
+        except ValueError:
+            return False
+
+
+def is_path_in_allowed_scope(
+    candidate_path: Path, mega_mode: bool, mega_path: Path, local_root: Path
+) -> bool:
+    """Returns whether a path resolves inside the active storage scope."""
+    if mega_mode:
+        return is_path_inside_folder(candidate_path, mega_path)
+    return (
+        is_path_inside_folder(candidate_path, local_root)
+        and not is_path_inside_folder(candidate_path, mega_path)
+    )
 
 
 # ==================================================================
@@ -579,7 +594,9 @@ def passes_luhn_credit_card_check(candidate_text: str) -> bool:
 def is_valid_ssn_format(ssn_text: str) -> bool:
     """Verifies that a 9-digit SSN does not use invalid area/group/serial zeros."""
     parts = ssn_text.split("-")
-    if len(parts) != 3:
+    if len(parts) != 3 or [len(part) for part in parts] != [3, 2, 4]:
+        return False
+    if not all(part.isdigit() for part in parts):
         return False
     area, group, serial = parts
     if area in ("000", "666") or area.startswith("9"):
@@ -1027,9 +1044,37 @@ def scan_single_file_safely(
         return FileScanSummary(str(file_path), file_size, [], True, f"Scan error: {error}")
 
 
+def get_file_extension(filename: str) -> str:
+    """Returns a lowercase extension, including for single-dot dotfiles like .env."""
+    extension = os.path.splitext(filename)[1].lower()
+    if not extension and filename.startswith("."):
+        return filename.lower()
+    return extension
+
+
 def is_hive_file(file_path: Path) -> bool:
     """Returns True if the file looks like a Windows Registry hive or log."""
-    return file_path.name.upper() in HIVE_FILENAMES_UPPER or file_path.suffix.lower() in HIVE_EXTENSIONS
+    return (
+        file_path.name.upper() in HIVE_FILENAMES_UPPER
+        or get_file_extension(file_path.name) in HIVE_EXTENSIONS
+    )
+
+
+def file_matches_scan_filters(
+    filename: str, allowed_extensions: Optional[set], include_hives: bool, include_hidden: bool
+) -> bool:
+    """Applies the shared hidden-file, hive, binary, and extension filters."""
+    if not include_hidden and filename.startswith("."):
+        return False
+    extension = get_file_extension(filename)
+    is_hive = is_hive_file(Path(filename))
+    if is_hive and not include_hives:
+        return False
+    if extension in IGNORED_BINARY_EXTENSIONS and not (include_hives and is_hive):
+        return False
+    if allowed_extensions is not None and extension not in allowed_extensions:
+        return False
+    return True
 
 
 def scan_registry_hive(
@@ -1085,22 +1130,37 @@ def gather_candidate_files(
     stop_event: threading.Event,
     include_hives: bool = False,
     include_hidden: bool = True,
-    folder_keywords: Sequence[str] = ()
+    folder_keywords: Sequence[str] = (),
+    scope_root: Optional[Path] = None
 ) -> List[Path]:
-    """Walks the folder tree safely, isolating MEGA vs. Local Drive files."""
+    """Walks the folder tree safely without following links outside the active scope."""
+    if scope_root is None:
+        scope_root = root_folder.parent if root_folder.is_file() else root_folder
+    else:
+        scope_root = scope_root.expanduser()
     if root_folder.is_file():
-        if not include_hidden and root_folder.name.startswith("."):
+        if not is_path_inside_folder(root_folder, scope_root):
             return []
         if exclude_mega_mount and is_path_inside_folder(root_folder, mega_mount_path):
             return []
+        if skip_symlinks and root_folder.is_symlink():
+            return []
+        if not file_matches_scan_filters(
+            root_folder.name, allowed_extensions, include_hives, include_hidden
+        ):
+            return []
         return [root_folder]
+    if not is_path_inside_folder(root_folder, scope_root):
+        return []
     candidate_files: List[Path] = []
     visited_real_paths = set()
     for current_root, dirs, files in os.walk(root_folder, followlinks=not skip_symlinks):
         if stop_event.is_set():
             break
         current_root_path = Path(current_root)
-        # In Local Drive Only mode, completely skip the MEGA mount folder
+        if not is_path_inside_folder(current_root_path, scope_root):
+            dirs[:] = []
+            continue
         if exclude_mega_mount and is_path_inside_folder(current_root_path, mega_mount_path):
             dirs[:] = []
             continue
@@ -1114,6 +1174,9 @@ def gather_candidate_files(
         visited_real_paths.add(real_dir)
         kept_dirs = []
         for folder_name in dirs:
+            folder_path = current_root_path / folder_name
+            if not is_path_inside_folder(folder_path, scope_root):
+                continue
             is_hidden = folder_name.startswith(".")
             matches_folder_keyword = any(
                 keyword and keyword.lower() in folder_name.lower()
@@ -1123,23 +1186,21 @@ def gather_candidate_files(
                 continue
             if skip_excluded_folders and folder_name in EXCLUDED_FOLDER_NAMES and not matches_folder_keyword:
                 continue
-            if exclude_mega_mount and is_path_inside_folder(current_root_path / folder_name, mega_mount_path):
+            if exclude_mega_mount and is_path_inside_folder(folder_path, mega_mount_path):
                 continue
             kept_dirs.append(folder_name)
         dirs[:] = kept_dirs
         for filename in files:
-            if not include_hidden and filename.startswith("."):
-                continue
-            ext = os.path.splitext(filename)[1].lower()
-            is_hive = filename.upper() in HIVE_FILENAMES_UPPER or ext in HIVE_EXTENSIONS
-            if is_hive and not include_hives:
-                continue
-            if ext in IGNORED_BINARY_EXTENSIONS and not (include_hives and is_hive):
-                continue
-            if allowed_extensions is not None and ext not in allowed_extensions:
-                continue
             full_path = current_root_path / filename
+            if not is_path_inside_folder(full_path, scope_root):
+                continue
+            if exclude_mega_mount and is_path_inside_folder(full_path, mega_mount_path):
+                continue
             if skip_symlinks and full_path.is_symlink():
+                continue
+            if not file_matches_scan_filters(
+                filename, allowed_extensions, include_hives, include_hidden
+            ):
                 continue
             candidate_files.append(full_path)
     return candidate_files
@@ -1181,13 +1242,14 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
         start_path = Path(initial_dir).expanduser() if initial_dir else (self.mega_path if mega_mode else self.local_root)
         if start_path.is_file():
             start_path = start_path.parent
-        if mega_mode:
-            if not is_path_inside_folder(start_path, self.mega_path) or not start_path.exists():
-                start_path = self.mega_path
-        else:
-            if is_path_inside_folder(start_path, self.mega_path) or not start_path.exists():
-                start_path = self.local_root
+        scope_root = self.mega_path if mega_mode else self.local_root
+        if (
+            not is_path_in_allowed_scope(start_path, mega_mode, self.mega_path, self.local_root)
+            or not start_path.exists()
+        ):
+            start_path = scope_root
         self.current_path = start_path
+        self.scope_root = scope_root
         nav = tk.Frame(self, padx=10, pady=8, bg=theme["bg"])
         nav.pack(side="top", fill="x")
         self.up_btn = tk.Button(
@@ -1235,9 +1297,7 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
     def populate_directory_listing(self) -> None:
         self.listbox.delete(0, "end")
         self.path_lbl.config(text=str(self.current_path))
-        if self.mega_mode and self.current_path.resolve() == self.mega_path.resolve():
-            self.up_btn.config(state="disabled")
-        elif not self.mega_mode and self.current_path.parent == self.current_path:
+        if self.current_path.resolve() == self.scope_root.resolve():
             self.up_btn.config(state="disabled")
         else:
             self.up_btn.config(state="normal")
@@ -1250,7 +1310,7 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
             self.listbox.insert("end", f"(Cannot read folder: {error})")
             return
         for entry in entries:
-            if not self.mega_mode and is_path_inside_folder(entry, self.mega_path):
+            if not is_path_in_allowed_scope(entry, self.mega_mode, self.mega_path, self.local_root):
                 continue
             if entry.is_dir():
                 self.listbox.insert("end", f"[FOLDER]  {entry.name}")
@@ -1259,7 +1319,7 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
 
     def go_up_folder(self) -> None:
         parent = self.current_path.parent
-        if self.mega_mode and not is_path_inside_folder(parent, self.mega_path):
+        if not is_path_in_allowed_scope(parent, self.mega_mode, self.mega_path, self.local_root):
             return
         self.current_path = parent
         self.populate_directory_listing()
@@ -1272,28 +1332,34 @@ class ScopedFolderBrowserDialog(tk.Toplevel):
         if item_text.startswith("[FOLDER]  "):
             folder_name = item_text[len("[FOLDER]  "):]
             next_path = self.current_path / folder_name
-            if not self.mega_mode and is_path_inside_folder(next_path, self.mega_path):
+            if not is_path_in_allowed_scope(next_path, self.mega_mode, self.mega_path, self.local_root):
                 return
             self.current_path = next_path
             self.populate_directory_listing()
         elif item_text.startswith("[FILE]    "):
             file_name = item_text[len("[FILE]    "):]
-            self.selected_folder = str(self.current_path / file_name)
+            selected_path = self.current_path / file_name
+            if not is_path_in_allowed_scope(selected_path, self.mega_mode, self.mega_path, self.local_root):
+                return
+            self.selected_folder = str(selected_path)
             self.destroy()
 
     def confirm_selection(self) -> None:
+        selected_path = self.current_path
         sel = self.listbox.curselection()
         if sel:
             item_text = self.listbox.get(sel[0])
             if item_text.startswith("[FOLDER]  "):
-                self.selected_folder = str(self.current_path / item_text[len("[FOLDER]  "):])
-                self.destroy()
-                return
-            if item_text.startswith("[FILE]    "):
-                self.selected_folder = str(self.current_path / item_text[len("[FILE]    "):])
-                self.destroy()
-                return
-        self.selected_folder = str(self.current_path)
+                selected_path = self.current_path / item_text[len("[FOLDER]  "):]
+            elif item_text.startswith("[FILE]    "):
+                selected_path = self.current_path / item_text[len("[FILE]    "):]
+        if not is_path_in_allowed_scope(selected_path, self.mega_mode, self.mega_path, self.local_root):
+            messagebox.showwarning(
+                "Outside Allowed Scope",
+                "The selected item is outside the active storage scope."
+            )
+            return
+        self.selected_folder = str(selected_path)
         self.destroy()
 
 
@@ -1302,7 +1368,7 @@ class MegaSensitiveHunterApp:
 
     def __init__(self, root: tk.Tk, startup_folder: str) -> None:
         self.root = root
-        self.root.title("MEGA & Local Sensitive Data Hunter v3.3 — Ubuntu Scanner")
+        self.root.title("MEGA & Local Sensitive Data Hunter v3.4 — Ubuntu Scanner")
         self.root.geometry("1340x1000")
         self.root.minsize(1200, 800)
         # Threading & scan state
@@ -1953,7 +2019,7 @@ class MegaSensitiveHunterApp:
             "[Desktop Entry]\n"
             "Version=1.0\n"
             "Type=Application\n"
-            "Name=MEGA & Local Data Hunter v3.3\n"
+            "Name=MEGA & Local Data Hunter v3.4\n"
             "Comment=Scan MEGA storage or local drives for passwords, keys, usernames, and PII\n"
             f'Exec=/usr/bin/env python3 "{script_path}"\n'
             "Icon=system-search\n"
@@ -1992,7 +2058,7 @@ class MegaSensitiveHunterApp:
             messagebox.showinfo(
                 "Desktop Shortcut Created",
                 "Launcher created at:\n" + "\n".join(created) +
-                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.3' on your Desktop "
+                "\n\nYou can now double-click 'MEGA & Local Data Hunter v3.4' on your Desktop "
                 "or open it from your Ubuntu Applications menu without opening a terminal."
             )
             self.status_message_var.set("Desktop shortcut created successfully.")
@@ -2086,21 +2152,25 @@ class MegaSensitiveHunterApp:
     # SCANNING, PAUSING, RESUMING & STOPPING
     # ------------------------------------------------------------------
 
-    def validate_scan_target(self, root_path: Path, is_mega: bool, mega_path: Path) -> bool:
+    def validate_scan_target(
+        self, root_path: Path, is_mega: bool, mega_path: Path, local_root: Optional[Path] = None
+    ) -> bool:
         """Checks scope and path validity before any scan state is changed."""
-        if is_mega and not is_path_inside_folder(root_path, mega_path):
-            messagebox.showwarning(
-                "MEGA Mode Active",
-                f"Storage Scope is set to 'MEGA Cloud Drive Only'.\n"
-                f"Target path must be inside {MEGA_MOUNT_FOLDER}."
-            )
-            return False
-        if not is_mega and is_path_inside_folder(root_path, mega_path):
-            messagebox.showwarning(
-                "Local Drive Mode Active",
-                f"Storage Scope is set to 'Local Drive Only'.\n"
-                f"Scanning {MEGA_MOUNT_FOLDER} is disabled in Local mode."
-            )
+        local_root = (local_root or Path(LOCAL_DRIVE_ROOT_FOLDER)).expanduser()
+        mega_path = mega_path.expanduser()
+        if not is_path_in_allowed_scope(root_path, is_mega, mega_path, local_root):
+            if is_mega:
+                messagebox.showwarning(
+                    "MEGA Mode Active",
+                    f"Storage Scope is set to 'MEGA Cloud Drive Only'.\n"
+                    f"Target path must be inside {mega_path}."
+                )
+            else:
+                messagebox.showwarning(
+                    "Local Drive Mode Active",
+                    f"Storage Scope is set to 'Local Drive Only'.\n"
+                    f"Target path must be inside {local_root} and outside {mega_path}."
+                )
             return False
         if not root_path.exists():
             messagebox.showwarning("Path Not Found", f"The path does not exist:\n{root_path}")
@@ -2131,6 +2201,7 @@ class MegaSensitiveHunterApp:
             "skip_symlinks": self.skip_symlinks_var.get(),
             "skip_excluded": self.skip_excluded_var.get(),
             "exclude_mega_mount": not is_mega,
+            "mega_mode": is_mega,
             "mega_mount_path": mega_path,
             "include_hives": self.registry_scan_var.get() or self.raw_hive_scan_var.get(),
             "registry_scan": self.registry_scan_var.get(),
@@ -2206,6 +2277,14 @@ class MegaSensitiveHunterApp:
 
     def _background_scan_coordinator(self, root_path: Path, config: dict) -> None:
         start_time = time.time()
+        if "mega_mode" in config:
+            mega_mode = config["mega_mode"]
+        else:
+            mega_mode = (
+                not config["exclude_mega_mount"]
+                and is_path_inside_folder(root_path, config["mega_mount_path"])
+            )
+        scope_root = config["mega_mount_path"] if mega_mode else None
         candidate_files = gather_candidate_files(
             root_path,
             config["extensions"],
@@ -2216,7 +2295,8 @@ class MegaSensitiveHunterApp:
             self.stop_scan_event,
             config["include_hives"],
             config["include_hidden"],
-            config["keywords"]
+            config["keywords"],
+            scope_root=scope_root
         )
         total_files = len(candidate_files)
         if total_files == 0 or self.stop_scan_event.is_set():
@@ -2407,7 +2487,7 @@ class MegaSensitiveHunterApp:
                 restored_iid = iid
         if restored_iid is not None:
             self.tree.selection_set(restored_iid)
-        elif self.displayed_results and not keep_selection:
+        elif self.displayed_results:
             self.tree.selection_set("0")
             self.tree.focus("0")
             self.on_file_row_clicked()
