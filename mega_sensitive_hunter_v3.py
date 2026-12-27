@@ -107,13 +107,6 @@ HIVE_FILENAMES_UPPER = {name.upper() for name in HIVE_FILENAMES}
 # Known .dat hives are matched by filename above, so arbitrary .dat files stay excluded.
 HIVE_EXTENSIONS = {".hve", ".log", ".log1", ".log2", ".alt", ".sav", ".blf", ".regtrans-ms"}
 
-# True = On: parse Registry hives with python-registry (if installed) and scan keys/values
-START_WITH_REGISTRY_SCAN = False
-
-# True = On: scan hive files as raw text (binary hives -> fragmented strings/false positives)
-START_WITH_RAW_HIVE_SCAN = False
-
-
 # ==================================================================
 # [BLUE TOGGLE ZONE] - ALL YES/NO (True/False) SWITCHES ARE LISTED HERE
 # Change any value below to True (Yes / ON) or False (No / OFF).
@@ -179,6 +172,31 @@ START_WITH_DRY_RUN = False
 # True  = Yes / ON  (Debug mode: includes full tracebacks in error dialogs)
 # False = No  / OFF (Friendly error messages only)
 START_WITH_DEBUG_MODE = False
+
+# TOGGLE 12 - Parse Windows Registry hives with python-registry?
+# True  = Yes / ON  (Uses python-registry when installed; friendly fallback otherwise)
+# False = No  / OFF (Does not parse Registry hives with the optional parser)
+START_WITH_REGISTRY_SCAN = False
+
+# TOGGLE 13 - Scan Registry hive files as raw text?
+# True  = Yes / ON  (Scans binary hive content as text; may produce fragmented matches)
+# False = No  / OFF (Does not raw-scan hive files)
+START_WITH_RAW_HIVE_SCAN = False
+
+# TOGGLE 14 - Include hidden files and folders in scans?
+# True  = Yes / ON  (Includes dotfiles and hidden folders unless another safety rule skips them)
+# False = No  / OFF (Skips hidden files and folders)
+START_WITH_HIDDEN_FILES = True
+
+# TOGGLE 15 - Red Team results: show all findings?
+# True  = Yes / ON  (Shows Low, Medium, High, and Critical findings)
+# False = No  / OFF (Uses the normal probability filter unless Blue Team is active)
+START_WITH_RED_TEAM = False
+
+# TOGGLE 16 - Blue Team results: show only Medium and High findings?
+# True  = Yes / ON  (Shows only Medium and High findings)
+# False = No  / OFF (Uses the normal probability filter unless Red Team is active)
+START_WITH_BLUE_TEAM = False
 
 # ---------- END OF BLUE TOGGLE ZONE ----------
 
@@ -440,15 +458,22 @@ class FileScanSummary:
     skipped: bool = False
     skip_reason: str = ""
 
-    def filtered_findings(self, med_high_only: bool) -> List[MatchFinding]:
-        """Returns findings matching the active Medium & High+ probability filter."""
+    def filtered_findings(self, med_high_only: bool, team_mode: str = "") -> List[MatchFinding]:
+        """Returns findings visible under the active probability and team filters."""
+        if team_mode == "RED":
+            return list(self.findings)
+        if team_mode == "BLUE":
+            return [
+                finding for finding in self.findings
+                if PROBABILITY_RANK.get(finding.probability, 0) in (2, 3)
+            ]
         if not med_high_only:
             return list(self.findings)
         return [finding for finding in self.findings if PROBABILITY_RANK.get(finding.probability, 0) >= 2]
 
-    def highest_probability(self, med_high_only: bool = False) -> str:
+    def highest_probability(self, med_high_only: bool = False, team_mode: str = "") -> str:
         """Returns the highest probability label among visible findings in this file."""
-        relevant = self.filtered_findings(med_high_only)
+        relevant = self.filtered_findings(med_high_only, team_mode)
         if not relevant:
             return "NONE"
         best = max(relevant, key=lambda finding: PROBABILITY_RANK.get(finding.probability, 0))
@@ -570,6 +595,27 @@ def compile_all_rules(ignore_case: bool) -> List[dict]:
 # ==================================================================
 # SAFE INTERVAL-MERGING REDACTION ENGINE
 # ==================================================================
+
+
+def toggle_state_text(is_on: bool) -> str:
+    """Returns the visible ON/OFF and TRUE/FALSE state for a toggle."""
+    return "ON (TRUE)" if is_on else "OFF (FALSE)"
+
+
+def build_context_excerpt(
+    text: str, start: int, end: int, context_size: int = 30
+) -> Tuple[str, Tuple[int, int]]:
+    """Returns an excerpt with context around a finding and its adjusted span."""
+    start = max(0, min(start, len(text)))
+    end = max(start, min(end, len(text)))
+    context_start = max(0, start - context_size)
+    context_end = min(len(text), end + context_size)
+    prefix = "..." if context_start > 0 else ""
+    suffix = "..." if context_end < len(text) else ""
+    excerpt = prefix + text[context_start:context_end] + suffix
+    excerpt_start = len(prefix) + start - context_start
+    excerpt_end = len(prefix) + end - context_start
+    return excerpt, (excerpt_start, excerpt_end)
 
 
 def redact_line_with_spans(
@@ -880,10 +926,14 @@ def gather_candidate_files(
     exclude_mega_mount: bool,
     mega_mount_path: Path,
     stop_event: threading.Event,
-    include_hives: bool = False
+    include_hives: bool = False,
+    include_hidden: bool = True,
+    folder_keywords: Sequence[str] = ()
 ) -> List[Path]:
     """Walks the folder tree safely, isolating MEGA vs. Local Drive files."""
     if root_folder.is_file():
+        if not include_hidden and root_folder.name.startswith("."):
+            return []
         if exclude_mega_mount and is_path_inside_folder(root_folder, mega_mount_path):
             return []
         return [root_folder]
@@ -907,13 +957,22 @@ def gather_candidate_files(
         visited_real_paths.add(real_dir)
         kept_dirs = []
         for folder_name in dirs:
-            if skip_excluded_folders and folder_name in EXCLUDED_FOLDER_NAMES:
+            is_hidden = folder_name.startswith(".")
+            matches_folder_keyword = any(
+                keyword and keyword.lower() in folder_name.lower()
+                for keyword in folder_keywords
+            )
+            if not include_hidden and is_hidden:
+                continue
+            if skip_excluded_folders and folder_name in EXCLUDED_FOLDER_NAMES and not matches_folder_keyword:
                 continue
             if exclude_mega_mount and is_path_inside_folder(current_root_path / folder_name, mega_mount_path):
                 continue
             kept_dirs.append(folder_name)
         dirs[:] = kept_dirs
         for filename in files:
+            if not include_hidden and filename.startswith("."):
+                continue
             ext = os.path.splitext(filename)[1].lower()
             is_hive = filename.upper() in HIVE_FILENAMES_UPPER or ext in HIVE_EXTENSIONS
             if is_hive and not include_hives:
@@ -1073,8 +1132,8 @@ class MegaSensitiveHunterApp:
     def __init__(self, root: tk.Tk, startup_folder: str) -> None:
         self.root = root
         self.root.title("MEGA & Local Sensitive Data Hunter v3 — Ubuntu Scanner")
-        self.root.geometry("1340x910")
-        self.root.minsize(1060, 720)
+        self.root.geometry("1340x1000")
+        self.root.minsize(1060, 800)
         # Threading & scan state
         self.stop_scan_event = threading.Event()
         self.pause_scan_event = threading.Event()
@@ -1087,7 +1146,8 @@ class MegaSensitiveHunterApp:
         self.displayed_results: List[FileScanSummary] = []
         self.currently_selected_file: Optional[FileScanSummary] = None
         self.themed_widgets: List[Tuple[tk.Widget, str]] = []
-        # --- ALL 10 BLUE TOGGLE SWITCHES BOUND TO LIVE UI VARIABLES ---
+        self.toggle_status_vars: List[Tuple[tk.BooleanVar, tk.StringVar]] = []
+        # --- ALL BLUE TOGGLE SWITCHES BOUND TO LIVE UI VARIABLES ---
         self.mega_mode_var = tk.BooleanVar(value=START_IN_MEGA_MODE)
         self.redact_on_var = tk.BooleanVar(value=START_WITH_REDACTION_ON)
         self.auto_detect_var = tk.BooleanVar(value=START_WITH_AUTO_DETECT_ON)
@@ -1102,6 +1162,9 @@ class MegaSensitiveHunterApp:
         self.debug_mode_var = tk.BooleanVar(value=START_WITH_DEBUG_MODE)
         self.registry_scan_var = tk.BooleanVar(value=START_WITH_REGISTRY_SCAN)
         self.raw_hive_scan_var = tk.BooleanVar(value=START_WITH_RAW_HIVE_SCAN)
+        self.hidden_files_var = tk.BooleanVar(value=START_WITH_HIDDEN_FILES)
+        self.red_team_var = tk.BooleanVar(value=START_WITH_RED_TEAM)
+        self.blue_team_var = tk.BooleanVar(value=START_WITH_BLUE_TEAM)
         # Determine initial folder based on Toggle 0 (MEGA vs Local Mode)
         default_dir = startup_folder if startup_folder else (
             MEGA_MOUNT_FOLDER if START_IN_MEGA_MODE else LOCAL_DRIVE_ROOT_FOLDER
@@ -1214,68 +1277,63 @@ class MegaSensitiveHunterApp:
         self.register_widget(extension_entry, "entry")
 
     def build_all_blue_toggles_panel(self) -> None:
-        """Exposes every single True/False feature switch highlighted in BLUE inside the UI."""
+        """Displays every feature switch as a vertical numbered ON/OFF list."""
         self.toggles_box = tk.LabelFrame(
-            self.root, text=" BLUE TOGGLE SWITCHES — Turn Any Feature ON (True) or OFF (False) ",
+            self.root, text=" BLUE TOGGLE SWITCHES — Vertical ON/OFF List ",
             padx=10, pady=6, font=("TkDefaultFont", 9, "bold")
         )
         self.toggles_box.pack(side="top", fill="x", padx=12, pady=(6, 4))
         self.register_widget(self.toggles_box, "blue_box")
-        self.build_toggle_row_a()
-        self.build_toggle_row_b()
-        self.build_toggle_row_c()
-        self.build_toggle_row_d()
-        self.build_toggle_row_e()
+        toggle_entries = [
+            ("1. Redact Sensitive Values", self.redact_on_var, self.on_live_redact_toggle),
+            ("2. Auto-Detect Secrets, Usernames & PII", self.auto_detect_var, None),
+            ("3. Ignore Upper/Lower Case", self.ignore_case_var, None),
+            ("4. Show Medium, High & Critical Only", self.med_high_only_var, self.on_live_probability_filter_toggle),
+            ("5. Detect Random Tokens (Entropy)", self.random_tokens_var, None),
+            ("6. Fast Parallel Scan", self.parallel_scan_var, None),
+            ("7. Skip Symbolic Links", self.skip_symlinks_var, None),
+            ("8. Skip System/Build Folders", self.skip_excluded_var, None),
+            ("9. Dark Mode Theme", self.dark_mode_var, self.apply_color_theme),
+            ("10. Dry Run (Preview Only)", self.dry_run_var, None),
+            ("11. Debug Mode", self.debug_mode_var, None),
+            ("12. Registry Scan (Proper Parser)", self.registry_scan_var, None),
+            ("13. Raw Hive Text Scan", self.raw_hive_scan_var, None),
+            ("14. Hidden Files", self.hidden_files_var, None),
+            ("15. Red Team (All Findings)", self.red_team_var, self.on_red_team_toggle),
+            ("16. Blue Team (Medium/High Only)", self.blue_team_var, self.on_blue_team_toggle),
+        ]
+        for label, variable, command in toggle_entries:
+            self.make_vertical_toggle(label, variable, command)
 
-    def make_toggle_row(self, pady=None) -> tk.Frame:
-        """Creates one row of toggle switches inside the blue toggles panel."""
+    def make_vertical_toggle(self, label: str, variable: tk.BooleanVar, command=None) -> None:
         row = tk.Frame(self.toggles_box)
-        if pady:
-            row.pack(side="top", fill="x", pady=pady)
-        else:
-            row.pack(side="top", fill="x")
+        row.pack(side="top", fill="x", pady=1)
         self.register_widget(row, "blue_box")
-        return row
-
-    def make_toggle(self, row: tk.Frame, text: str, variable: tk.BooleanVar, command=None, padx=None) -> None:
-        """Creates one blue checkbutton and registers it for theming."""
-        options = {"text": text, "variable": variable, "font": ("TkDefaultFont", 9, "bold")}
-        if command is not None:
-            options["command"] = command
-        toggle = tk.Checkbutton(row, **options)
-        if padx:
-            toggle.pack(side="left", padx=padx)
-        else:
-            toggle.pack(side="left")
+        status_var = tk.StringVar(value=toggle_state_text(variable.get()))
+        self.toggle_status_vars.append((variable, status_var))
+        toggle = tk.Checkbutton(
+            row,
+            text=label,
+            variable=variable,
+            font=("TkDefaultFont", 9, "bold"),
+            command=lambda: self.on_vertical_toggle(command)
+        )
+        toggle.pack(side="left")
         self.register_widget(toggle, "blue_chk")
+        status_label = tk.Label(
+            row, textvariable=status_var, font=("TkDefaultFont", 9, "bold"), anchor="w"
+        )
+        status_label.pack(side="left", padx=(12, 0))
+        self.register_widget(status_label, "blue_lbl")
 
-    def build_toggle_row_a(self) -> None:
-        row = self.make_toggle_row()
-        self.make_toggle(row, "1. Redact Sensitive Values (ON/OFF)", self.redact_on_var, self.on_live_redact_toggle, (0, 16))
-        self.make_toggle(row, "2. Show Medium & High+ Probability Only", self.med_high_only_var, self.on_live_probability_filter_toggle, (0, 16))
-        self.make_toggle(row, "3. Dark Mode Theme", self.dark_mode_var, self.apply_color_theme)
+    def refresh_toggle_statuses(self) -> None:
+        for variable, status_var in self.toggle_status_vars:
+            status_var.set(toggle_state_text(variable.get()))
 
-    def build_toggle_row_b(self) -> None:
-        row = self.make_toggle_row((4, 0))
-        self.make_toggle(row, "4. Auto-Detect Secrets, Usernames & PII", self.auto_detect_var, padx=(0, 14))
-        self.make_toggle(row, "5. Ignore Upper/Lower Case", self.ignore_case_var, padx=(0, 14))
-        self.make_toggle(row, "6. Detect Random Tokens (Entropy)", self.random_tokens_var)
-
-    def build_toggle_row_c(self) -> None:
-        row = self.make_toggle_row((4, 0))
-        self.make_toggle(row, "7. Fast Parallel Scan (Auto-OFF for MEGA, Auto-ON for Local)", self.parallel_scan_var, padx=(0, 14))
-        self.make_toggle(row, "8. Skip Symbolic Links (Loop Protection)", self.skip_symlinks_var, padx=(0, 14))
-        self.make_toggle(row, "9. Skip System/Build Folders (.git, node_modules)", self.skip_excluded_var)
-
-    def build_toggle_row_d(self) -> None:
-        row = self.make_toggle_row((4, 0))
-        self.make_toggle(row, "10. Dry Run (preview only - save nothing)", self.dry_run_var, padx=(0, 14))
-        self.make_toggle(row, "11. Debug Mode (show technical error details)", self.debug_mode_var)
-
-    def build_toggle_row_e(self) -> None:
-        row = self.make_toggle_row((4, 0))
-        self.make_toggle(row, "12. Registry scan (proper parser)", self.registry_scan_var, padx=(0, 14))
-        self.make_toggle(row, "13. Raw hive text scan", self.raw_hive_scan_var)
+    def on_vertical_toggle(self, command=None) -> None:
+        if command is not None:
+            command()
+        self.refresh_toggle_statuses()
 
     def build_progress_and_action_bar(self) -> None:
         bar = tk.Frame(self.root, padx=12, pady=6)
@@ -1332,6 +1390,14 @@ class MegaSensitiveHunterApp:
         )
         left_title.pack(side="top", fill="x", padx=6, pady=(6, 4))
         self.register_widget(left_title, "panel_lbl")
+        result_toolbar = tk.Frame(left)
+        result_toolbar.pack(side="top", fill="x", padx=6, pady=(0, 4))
+        self.register_widget(result_toolbar, "panel")
+        copy_folder_btn = tk.Button(
+            result_toolbar, text="Copy Folder Directory", command=self.copy_folder_directory
+        )
+        copy_folder_btn.pack(side="left")
+        self.register_widget(copy_folder_btn, "btn")
         tree_frame = tk.Frame(left)
         tree_frame.pack(side="top", fill="both", expand=True, padx=6, pady=(0, 6))
         self.register_widget(tree_frame, "panel")
@@ -1350,6 +1416,7 @@ class MegaSensitiveHunterApp:
         tree_scroll.pack(side="right", fill="y")
         self.tree.configure(yscrollcommand=tree_scroll.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_file_row_clicked)
+        self.tree.bind("<Double-1>", self.on_folder_column_double_click)
 
     def build_preview_pane(self) -> None:
         right = tk.Frame(self.paned)
@@ -1686,6 +1753,7 @@ class MegaSensitiveHunterApp:
             "include_hives": self.registry_scan_var.get() or self.raw_hive_scan_var.get(),
             "registry_scan": self.registry_scan_var.get(),
             "raw_hive_scan": self.raw_hive_scan_var.get(),
+            "include_hidden": self.hidden_files_var.get(),
         }
         coordinator = threading.Thread(
             target=self.background_scan_coordinator,
@@ -1728,7 +1796,9 @@ class MegaSensitiveHunterApp:
             config["exclude_mega_mount"],
             config["mega_mount_path"],
             self.stop_scan_event,
-            config["include_hives"]
+            config["include_hives"],
+            config["include_hidden"],
+            config["keywords"]
         )
         total_files = len(candidate_files)
         if total_files == 0 or self.stop_scan_event.is_set():
@@ -1815,8 +1885,12 @@ class MegaSensitiveHunterApp:
                         self.progress_percent_var.set(100.0)
                     self.refresh_filtered_file_list(keep_selection=False)
                     med_high = self.med_high_only_var.get()
+                    team_mode = self.result_team_mode()
                     visible_files = len(self.displayed_results)
-                    visible_hits = sum(len(result.filtered_findings(med_high)) for result in self.displayed_results)
+                    visible_hits = sum(
+                        len(result.filtered_findings(med_high, team_mode))
+                        for result in self.displayed_results
+                    )
                     prefix = "Scan STOPPED" if was_stopped else "Scan COMPLETE"
                     self.status_message_var.set(
                         f"{prefix}: Checked {len(final_results)} of {total_files} files in {elapsed:.1f}s — "
@@ -1831,6 +1905,23 @@ class MegaSensitiveHunterApp:
     # FILTERING, SELECTION & PREVIEW RENDERING
     # ------------------------------------------------------------------
 
+    def result_team_mode(self) -> str:
+        if self.red_team_var.get():
+            return "RED"
+        if self.blue_team_var.get():
+            return "BLUE"
+        return ""
+
+    def on_red_team_toggle(self) -> None:
+        if self.red_team_var.get():
+            self.blue_team_var.set(False)
+        self.on_live_probability_filter_toggle()
+
+    def on_blue_team_toggle(self) -> None:
+        if self.blue_team_var.get():
+            self.red_team_var.set(False)
+        self.on_live_probability_filter_toggle()
+
     def on_live_probability_filter_toggle(self) -> None:
         self.refresh_filtered_file_list(keep_selection=True)
         self.render_selected_file_preview()
@@ -1842,14 +1933,15 @@ class MegaSensitiveHunterApp:
             else None
         )
         med_high_only = self.med_high_only_var.get()
+        team_mode = self.result_team_mode()
         filtered: List[FileScanSummary] = []
         for summary in self.all_file_results:
-            if summary.filtered_findings(med_high_only):
+            if summary.filtered_findings(med_high_only, team_mode):
                 filtered.append(summary)
         filtered.sort(
             key=lambda item: (
-                -PROBABILITY_RANK.get(item.highest_probability(med_high_only), 0),
-                -len(item.filtered_findings(med_high_only))
+                -PROBABILITY_RANK.get(item.highest_probability(med_high_only, team_mode), 0),
+                -len(item.filtered_findings(med_high_only, team_mode))
             )
         )
         self.displayed_results = filtered
@@ -1858,8 +1950,8 @@ class MegaSensitiveHunterApp:
         restored_iid = None
         for idx, summary in enumerate(self.displayed_results):
             path_obj = Path(summary.file_path)
-            prob = summary.highest_probability(med_high_only)
-            count = len(summary.filtered_findings(med_high_only))
+            prob = summary.highest_probability(med_high_only, team_mode)
+            count = len(summary.filtered_findings(med_high_only, team_mode))
             iid = str(idx)
             self.tree.insert("", "end", iid=iid, values=(prob, path_obj.name, count, str(path_obj.parent)))
             if selected_path and summary.file_path == selected_path:
@@ -1895,15 +1987,17 @@ class MegaSensitiveHunterApp:
         self,
         summary: FileScanSummary,
         redact_on: bool,
-        highlights: Optional[List[Tuple[int, int, str]]] = None
+        highlights: Optional[List[Tuple[int, int, str]]] = None,
+        context_preview: bool = True
     ) -> str:
         path_obj = Path(summary.file_path)
         med_high_only = self.med_high_only_var.get()
-        findings_to_show = summary.filtered_findings(med_high_only)
+        team_mode = self.result_team_mode()
+        findings_to_show = summary.filtered_findings(med_high_only, team_mode)
         lines = [
             f"FILE NAME   : {path_obj.name}",
             f"FULL PATH   : {summary.file_path}",
-            f"PROBABILITY : {summary.highest_probability(med_high_only)} (Highest Match Severity)",
+            f"PROBABILITY : {summary.highest_probability(med_high_only, team_mode)} (Highest Match Severity)",
             f"REDACTION   : {'ON (Protected)' if redact_on else 'OFF (Raw Text)'}",
             f"MATCHES     : {len(findings_to_show)}",
             "=" * 78,
@@ -1917,18 +2011,37 @@ class MegaSensitiveHunterApp:
             line_hits = by_line[line_num]
             raw_line = line_hits[0].full_line_text
             display_line, spans = redact_line_with_spans(raw_line, line_hits, redact_on)
-            if len(display_line) > MAX_PREVIEW_LINE_CHARACTERS:
-                display_line = display_line[:MAX_PREVIEW_LINE_CHARACTERS] + " ..."
-                spans = [
-                    (start, min(end, len(display_line)), prob)
-                    for start, end, prob in spans if start < len(display_line)
-                ]
             reasons = ", ".join(f"[{hit.probability}] {hit.rule_name}" for hit in line_hits)
-            display_index = len(lines) + 1
             lines.append(f"Line {line_num} — {reasons}")
-            lines.append(f"    {display_line}")
-            if spans:
-                display_spans.append((display_index, spans))
+            if not context_preview:
+                if len(display_line) > MAX_PREVIEW_LINE_CHARACTERS:
+                    display_line = display_line[:MAX_PREVIEW_LINE_CHARACTERS] + " ..."
+                    spans = [
+                        (start, min(end, len(display_line)), prob)
+                        for start, end, prob in spans if start < len(display_line)
+                    ]
+                display_index = len(lines)
+                lines.append(f"    {display_line}")
+                if spans:
+                    display_spans.append((display_index, spans))
+                lines.append("-" * 78)
+                continue
+            if not spans:
+                if len(display_line) > MAX_PREVIEW_LINE_CHARACTERS:
+                    display_line = display_line[:MAX_PREVIEW_LINE_CHARACTERS] + " ..."
+                display_index = len(lines)
+                lines.append(f"    {display_line}")
+                lines.append("-" * 78)
+                continue
+            for start, end, probability in spans:
+                excerpt, (excerpt_start, excerpt_end) = build_context_excerpt(display_line, start, end)
+                if len(excerpt) > MAX_PREVIEW_LINE_CHARACTERS:
+                    excerpt = excerpt[:MAX_PREVIEW_LINE_CHARACTERS] + " ..."
+                excerpt_start = min(excerpt_start, len(excerpt))
+                excerpt_end = max(excerpt_start, min(excerpt_end, len(excerpt)))
+                display_index = len(lines)
+                lines.append(f"    {excerpt}")
+                display_spans.append((display_index, [(excerpt_start, excerpt_end, probability)]))
             lines.append("-" * 78)
         full_text = "\n".join(lines)
         if highlights is not None and display_spans:
@@ -1981,6 +2094,20 @@ class MegaSensitiveHunterApp:
     # ------------------------------------------------------------------
     # TOOLBAR & EXPORT ACTIONS
     # ------------------------------------------------------------------
+
+    def on_folder_column_double_click(self, event) -> None:
+        if self.tree.identify_column(event.x) == "#4":
+            self.copy_folder_directory()
+
+    def copy_folder_directory(self) -> None:
+        if self.currently_selected_file is None:
+            messagebox.showinfo("No File Selected", "Click a file in the left list first.")
+            return
+        folder = str(Path(self.currently_selected_file.file_path).parent)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(folder)
+        self.root.update()
+        self.status_message_var.set(f"Folder directory copied: {folder}")
 
     def open_containing_folder(self) -> None:
         if self.currently_selected_file is None:
@@ -2040,7 +2167,7 @@ class MegaSensitiveHunterApp:
         ]
         for summary in self.displayed_results:
             output.append("=" * 80)
-            output.append(self.format_file_report_text(summary, redact_on))
+            output.append(self.format_file_report_text(summary, redact_on, context_preview=False))
         try:
             Path(save_path).write_text("\n".join(output), encoding="utf-8")
             self.status_message_var.set(f"Report exported to: {save_path}")
